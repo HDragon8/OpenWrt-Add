@@ -1,5 +1,12 @@
 #![no_std]
 
+mod arena;
+mod checksum;
+mod gc_batch;
+pub use arena::*;
+pub use checksum::{ipv4_header_checksum, ipv6_checksum_diff};
+pub use gc_batch::*;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct EndpointKey4 {
@@ -17,6 +24,42 @@ pub const RESERVED_PORT_BIT: u16 = 1;
 pub const DEFAULT_SHORT_LIVED_TIMEOUT_SEC: u32 = 5;
 
 pub const PER_CPU_PORT_CACHE_CAP: usize = 4;
+pub const ALLOC_RETRY_BACKOFF_NS: u64 = 100_000_000;
+pub const ALLOC_RETRY_EPOCH_V4_INDEX: u32 = 0;
+pub const ALLOC_RETRY_EPOCH_V6_INDEX: u32 = 1;
+
+/// Per-CPU, per-family cooldown after a complete allocator scan found no port.
+/// A changed family epoch invalidates the deadline after pool reclamation.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AllocationBackoff {
+    pub epoch: u64,
+    pub retry_after_ns: u64,
+}
+
+#[cfg(not(target_arch = "bpf"))]
+unsafe impl aya::Pod for AllocationBackoff {}
+
+impl AllocationBackoff {
+    #[inline(always)]
+    pub const fn after_full_scan_failure(epoch: u64, now_ns: u64) -> Self {
+        Self {
+            epoch,
+            retry_after_ns: now_ns.saturating_add(ALLOC_RETRY_BACKOFF_NS),
+        }
+    }
+
+    /// A zero deadline or changed epoch needs no clock read.
+    #[inline(always)]
+    pub const fn needs_time(&self, epoch: u64) -> bool {
+        self.retry_after_ns != 0 && self.epoch == epoch
+    }
+
+    #[inline(always)]
+    pub const fn suppresses(&self, epoch: u64, now_ns: u64) -> bool {
+        self.needs_time(epoch) && now_ns < self.retry_after_ns
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,8 +92,7 @@ pub const fn port_probe_stride(span: u32, _probes_per_parity: u32) -> u32 {
     }
 }
 
-/// Scales the lazy `last_seen` update step with session timeout so active
-/// flows avoid dirtying shared HashMap cachelines on every second/packet.
+/// Scale timestamp refreshes with the timeout to reduce shared cacheline writes.
 #[inline(always)]
 pub const fn last_seen_refresh_interval_sec(timeout_sec: u32, is_short_lived: bool) -> u32 {
     if is_short_lived || timeout_sec < 20 {
@@ -130,7 +172,7 @@ macro_rules! impl_binding_meta {
     };
 }
 
-#[repr(C)]
+#[repr(C, align(8))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BindingValue4 {
     pub ip: u32,
@@ -138,6 +180,8 @@ pub struct BindingValue4 {
     /// Bit 0: `BINDING_FLAG_SHORT_LIVED`; bits 1..=15: reservation epoch.
     pub meta: u16,
     pub last_seen: u32,
+    /// Updated atomically with last_seen.
+    pub lease_state: u32,
 }
 
 impl_binding_meta!(BindingValue4);
@@ -156,17 +200,101 @@ pub struct EndpointKey6 {
 #[cfg(not(target_arch = "bpf"))]
 unsafe impl aya::Pod for EndpointKey6 {}
 
-#[repr(C)]
+#[repr(C, align(8))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BindingValue6 {
     pub ip: [u8; 16],
     pub port: u16,
     /// Bit 0: `BINDING_FLAG_SHORT_LIVED`; bits 1..=15: reservation epoch.
     pub meta: u16,
+    pub _pad: u32,
     pub last_seen: u32,
+    pub lease_state: u32,
 }
 
 impl_binding_meta!(BindingValue6);
+
+pub const LEASE_PHASE_MASK: u32 = 3;
+pub const LEASE_ACTIVE: u32 = 0;
+pub const LEASE_PENDING: u32 = 1;
+pub const LEASE_RETIRED: u32 = 2;
+/// Authoritative timeout class, changed atomically with the clock.
+pub const LEASE_LONG_LIVED: u32 = 4;
+/// The publisher has finished every payload and index write, including rollback.
+pub const LEASE_PUBLISH_DONE: u32 = 8;
+
+/// Pack adjacent timestamp and state fields in their native byte order.
+#[inline(always)]
+pub const fn pack_lease(last_seen: u32, state: u32) -> u64 {
+    let t = last_seen.to_ne_bytes();
+    let s = state.to_ne_bytes();
+    u64::from_ne_bytes([t[0], t[1], t[2], t[3], s[0], s[1], s[2], s[3]])
+}
+
+#[inline(always)]
+pub const fn lease_seen(word: u64) -> u32 {
+    let b = word.to_ne_bytes();
+    u32::from_ne_bytes([b[0], b[1], b[2], b[3]])
+}
+
+#[inline(always)]
+pub const fn lease_state(word: u64) -> u32 {
+    let b = word.to_ne_bytes();
+    u32::from_ne_bytes([b[4], b[5], b[6], b[7]])
+}
+
+#[inline(always)]
+pub const fn lease_phase(word: u64) -> u32 {
+    lease_state(word) & LEASE_PHASE_MASK
+}
+
+#[inline(always)]
+pub const fn lease_with_phase(word: u64, phase: u32) -> u64 {
+    pack_lease(
+        lease_seen(word),
+        (lease_state(word) & !LEASE_PHASE_MASK) | phase,
+    )
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GcRequest {
+    pub ip: [u8; 16],
+    /// Internal endpoint port, in network byte order.
+    pub port: u16,
+    /// Public port, in host byte order.
+    pub external_port: u16,
+    pub family: u32,
+    pub now: u32,
+    pub timeout: u32,
+    /// Arena index, generation and phase identifying the slot to collect.
+    pub token: u64,
+    pub operation: u32,
+    pub _pad: u32,
+}
+
+#[cfg(not(target_arch = "bpf"))]
+unsafe impl aya::Pod for GcRequest {}
+
+pub const GC_OP_RETIRE: u32 = 0;
+pub const GC_OP_RELEASE: u32 = 1;
+pub const GC_OP_RECOVER: u32 = 2;
+pub const GC_FAMILY_FRAG_IN4: u32 = 14;
+pub const GC_FAMILY_FRAG_OUT4: u32 = 24;
+pub const GC_FAMILY_FRAG_IN6: u32 = 16;
+pub const GC_FAMILY_FRAG_OUT6: u32 = 26;
+
+pub const GC_KEEP: u32 = 0;
+/// A slot was released without making a public port available.
+pub const GC_REMOVED: u32 = 1;
+pub const GC_RETRY: u32 = 2;
+/// A public port became available; wake the corresponding allocator.
+pub const GC_PORT_REMOVED: u32 = 3;
+/// Retirement and index removal completed; RELEASE requires a grace period.
+pub const GC_RETIRED: u32 = 4;
+
+/// A retirement hint for the supplied endpoint and public port.
+pub const SESSION_EVENT_RETIRED: u16 = 0x4000;
 
 #[cfg(not(target_arch = "bpf"))]
 unsafe impl aya::Pod for BindingValue6 {}
@@ -278,7 +406,8 @@ pub struct GlobalConfig {
     pub enabled_v4: u32,
     pub enabled_v6: u32,
     pub flowcone_mark: u32,
-    pub frag_epoch: u32,
+    pub frag_epoch4: u32,
+    pub frag_epoch6: u32,
     pub timeout_sec: u32,
 }
 
@@ -333,6 +462,7 @@ pub fn is_routable_internal_ipv6(addr: &[u8; 16], allow_all_internal: bool) -> b
 
 pub const MAX_BINDINGS: u32 = 65536;
 pub const FRAG_MAP_ENTRIES: u32 = 4096;
+pub const FRAG_TIMEOUT_SEC: u32 = 10;
 pub const SESSION_EVENT_RINGBUF_BYTES: u32 = 524_288;
 pub const PORT_STATE_ENTRIES: u32 = 65536;
 pub const PORT_BITMAP_SLOTS: u32 = 512;
@@ -603,6 +733,46 @@ pub unsafe fn locate_ipv6_nexthdr(
     }
 }
 
+/// Locate UDP in an ICMPv6 quote, accepting only a first Fragment header.
+///
+/// # Safety
+/// `data..data_end` must be readable packet memory.
+#[inline(always)]
+pub unsafe fn locate_quoted_ipv6_udp(
+    data: usize,
+    data_end: usize,
+    ip_rel: usize,
+    nh: u8,
+) -> Option<usize> {
+    let (mut next, mut rel, _) = unsafe { walk_ipv6_ext(data, data_end, ip_rel, nh) }?;
+    if next == IPPROTO_FRAGMENT {
+        if data + rel + 8 > data_end || unsafe { read_be16(data + rel + 2) } & 0xfff8 != 0 {
+            return None;
+        }
+        next = unsafe { read_u8(data + rel) };
+        rel += 8;
+        for _ in 0..4 {
+            if next != IPPROTO_DSTOPTS {
+                break;
+            }
+            if data + rel + 2 > data_end {
+                return None;
+            }
+            let len = (unsafe { read_u8(data + rel + 1) } as usize + 1) * 8;
+            if data + rel + len > data_end {
+                return None;
+            }
+            next = unsafe { read_u8(data + rel) };
+            rel += len;
+        }
+    }
+    if next == IPPROTO_UDP && data + rel + 8 <= data_end {
+        Some(rel)
+    } else {
+        None
+    }
+}
+
 /// Walk Hop-by-Hop / Destination Options / Routing headers until the Fragment
 /// header, returning its offset relative to `data`.
 ///
@@ -624,6 +794,13 @@ pub unsafe fn ipv6_fragment_offset(
 }
 
 #[cfg(test)]
+mod arena_model_tests;
+#[cfg(test)]
+mod bitmap_model_tests;
+#[cfg(test)]
+mod lease_model_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use core::mem::{align_of, size_of};
@@ -631,6 +808,39 @@ mod tests {
     fn slice_bounds(buf: &[u8]) -> (usize, usize) {
         let start = buf.as_ptr() as usize;
         (start, start + buf.len())
+    }
+
+    #[test]
+    fn quoted_ipv6_udp_accepts_first_fragments_only() {
+        for with_options in [false, true] {
+            let udp = if with_options { 56 } else { 48 };
+            let mut packet = [0u8; 64];
+            packet[40] = if with_options {
+                IPPROTO_DSTOPTS
+            } else {
+                IPPROTO_UDP
+            };
+            packet[43] = 1;
+            if with_options {
+                packet[48] = IPPROTO_UDP;
+            }
+            let (start, end) = slice_bounds(&packet[..udp + 8]);
+            assert_eq!(
+                unsafe { locate_quoted_ipv6_udp(start, end, 0, IPPROTO_FRAGMENT) },
+                Some(udp)
+            );
+            assert_eq!(
+                unsafe { locate_quoted_ipv6_udp(start, end - 1, 0, IPPROTO_FRAGMENT) },
+                None
+            );
+            packet[42] = 0;
+            packet[43] = 8;
+            let (start, end) = slice_bounds(&packet[..udp + 8]);
+            assert_eq!(
+                unsafe { locate_quoted_ipv6_udp(start, end, 0, IPPROTO_FRAGMENT) },
+                None
+            );
+        }
     }
 
     #[test]
@@ -765,18 +975,91 @@ mod tests {
     }
 
     #[test]
+    fn allocation_backoff_zero_state_needs_no_clock() {
+        let backoff = AllocationBackoff::default();
+        for epoch in [0, 1, u64::MAX] {
+            assert!(!backoff.needs_time(epoch));
+            assert!(!backoff.suppresses(epoch, 0));
+        }
+    }
+
+    #[test]
+    fn allocation_backoff_deadline_and_epoch_invalidation() {
+        let failed_at = 5_000_000_000;
+        let backoff = AllocationBackoff::after_full_scan_failure(7, failed_at);
+        let deadline = failed_at + ALLOC_RETRY_BACKOFF_NS;
+        assert!(backoff.needs_time(7));
+        for now in [failed_at, deadline - 1] {
+            assert!(backoff.suppresses(7, now));
+            assert!(!backoff.needs_time(8));
+            assert!(!backoff.suppresses(8, now));
+        }
+        assert!(!backoff.suppresses(7, deadline));
+        assert!(!backoff.suppresses(7, deadline + 1));
+        // An epoch advanced during a scan also invalidates that scan's failure.
+        let failure_after_reclaim = AllocationBackoff::after_full_scan_failure(7, deadline);
+        assert!(!failure_after_reclaim.suppresses(8, deadline));
+    }
+
+    #[test]
+    fn allocation_backoff_retries_are_bounded_without_epoch_progress() {
+        for failed_at in [0, 1, 9_999_999_999, u64::MAX - 1, u64::MAX] {
+            let backoff = AllocationBackoff::after_full_scan_failure(3, failed_at);
+            assert!(backoff.retry_after_ns >= failed_at);
+            assert!(backoff.retry_after_ns - failed_at <= ALLOC_RETRY_BACKOFF_NS);
+            assert!(!backoff.suppresses(3, backoff.retry_after_ns));
+        }
+
+        let mut backoff = AllocationBackoff::after_full_scan_failure(3, 0);
+        // A burst of suppressed requests must not slide the retry deadline.
+        for now in (0..ALLOC_RETRY_BACKOFF_NS).step_by(1_000_000) {
+            assert!(backoff.suppresses(3, now));
+        }
+        assert!(!backoff.suppresses(3, ALLOC_RETRY_BACKOFF_NS));
+        // Only another complete, failed scan starts the next bounded interval.
+        backoff = AllocationBackoff::after_full_scan_failure(3, ALLOC_RETRY_BACKOFF_NS);
+        assert!(backoff.suppresses(3, 2 * ALLOC_RETRY_BACKOFF_NS - 1));
+        assert!(!backoff.suppresses(3, 2 * ALLOC_RETRY_BACKOFF_NS));
+    }
+
+    #[test]
+    fn allocation_backoff_families_and_cpus_are_isolated() {
+        let v4 = ALLOC_RETRY_EPOCH_V4_INDEX as usize;
+        let v6 = ALLOC_RETRY_EPOCH_V6_INDEX as usize;
+        let mut epochs = [11, 22];
+        let mut cpus = [[AllocationBackoff::default(); 2]; 2];
+        cpus[0][v4] = AllocationBackoff::after_full_scan_failure(epochs[v4], 100);
+        assert!(cpus[0][v4].suppresses(epochs[v4], 101));
+        assert!(!cpus[0][v6].suppresses(epochs[v6], 101));
+        assert!(!cpus[1][v4].suppresses(epochs[v4], 101));
+
+        cpus[0][v6] = AllocationBackoff::after_full_scan_failure(epochs[v6], 100);
+        cpus[1][v4] = AllocationBackoff::after_full_scan_failure(epochs[v4], 100);
+        epochs[v4] += 1;
+        assert!(!cpus[0][v4].suppresses(epochs[v4], 101));
+        assert!(!cpus[1][v4].suppresses(epochs[v4], 101));
+        assert!(cpus[0][v6].suppresses(epochs[v6], 101));
+    }
+
+    #[test]
     fn test_shared_pod_layouts() {
         use core::mem::offset_of;
+        fn assert_pod<T: aya::Pod>() {}
+        assert_pod::<AllocationBackoff>();
+        assert_eq!(size_of::<AllocationBackoff>(), 16);
+        assert_eq!(align_of::<AllocationBackoff>(), 8);
+        assert_eq!(offset_of!(AllocationBackoff, epoch), 0);
+        assert_eq!(offset_of!(AllocationBackoff, retry_after_ns), 8);
         assert_eq!(size_of::<EndpointKey4>(), 8);
         assert_eq!(align_of::<EndpointKey4>(), 4);
-        assert_eq!(size_of::<BindingValue4>(), 12);
-        assert_eq!(align_of::<BindingValue4>(), 4);
+        assert_eq!(size_of::<BindingValue4>(), 16);
+        assert_eq!(align_of::<BindingValue4>(), 8);
         assert_eq!(offset_of!(BindingValue4, port), 4);
         assert_eq!(offset_of!(BindingValue4, meta), 6);
         assert_eq!(size_of::<EndpointKey6>(), 20);
         assert_eq!(align_of::<EndpointKey6>(), 2);
-        assert_eq!(size_of::<BindingValue6>(), 24);
-        assert_eq!(align_of::<BindingValue6>(), 4);
+        assert_eq!(size_of::<BindingValue6>(), 32);
+        assert_eq!(align_of::<BindingValue6>(), 8);
         assert_eq!(offset_of!(BindingValue6, port), 16);
         assert_eq!(offset_of!(BindingValue6, meta), 18);
         assert_eq!(size_of::<SessionEvent4>(), 12);
@@ -785,7 +1068,7 @@ mod tests {
         assert_eq!(size_of::<FragValue4>(), 12);
         assert_eq!(size_of::<FragKey6>(), 44);
         assert_eq!(size_of::<FragValue6>(), 24);
-        assert_eq!(size_of::<GlobalConfig>(), 60);
+        assert_eq!(size_of::<GlobalConfig>(), 64);
         assert_eq!(align_of::<GlobalConfig>(), 4);
     }
 
@@ -887,8 +1170,7 @@ mod tests {
             Ipv6L4::Fragment
         );
 
-        // 4 extension headers followed by Fragment header must still be
-        // recognized as Fragment
+        // The Fragment header follows the maximum supported extension chain.
         let mut pkt_4ext_frag = [0u8; 40 + 8 * 4 + 8];
         for i in 0..3 {
             pkt_4ext_frag[40 + i * 8] = IPPROTO_DSTOPTS;
@@ -947,12 +1229,40 @@ mod tests {
     }
 
     #[test]
+    fn lease_layout_and_full_timestamp_range() {
+        use core::mem::{align_of, offset_of, size_of};
+        assert_eq!(size_of::<BindingValue4>(), 16);
+        assert_eq!(size_of::<BindingValue6>(), 32);
+        assert_eq!(align_of::<BindingValue4>(), 8);
+        assert_eq!(align_of::<BindingValue6>(), 8);
+        assert_eq!(offset_of!(BindingValue4, last_seen) % 8, 0);
+        assert_eq!(offset_of!(BindingValue6, last_seen) % 8, 0);
+        assert_eq!(
+            offset_of!(BindingValue4, lease_state),
+            offset_of!(BindingValue4, last_seen) + 4
+        );
+        assert_eq!(
+            offset_of!(BindingValue6, lease_state),
+            offset_of!(BindingValue6, last_seen) + 4
+        );
+        assert_eq!(size_of::<GcRequest>(), 48);
+        for timestamp in [0, 1, u32::MAX - 1, u32::MAX] {
+            let lease = pack_lease(timestamp, 12 | LEASE_ACTIVE);
+            let retired = lease_with_phase(lease, LEASE_RETIRED);
+            assert_eq!(lease_seen(retired), timestamp);
+            assert_eq!(lease_state(retired), 12 | LEASE_RETIRED);
+            assert_eq!(lease_phase(retired), LEASE_RETIRED);
+        }
+    }
+
+    #[test]
     fn test_binding_meta_epoch_and_short_lived_flag() {
         let mut v4 = BindingValue4 {
             ip: 0x0a000001,
             port: 1234,
             meta: pack_binding_meta(true, 4),
             last_seen: 100,
+            lease_state: LEASE_ACTIVE,
         };
         assert!(v4.is_short_lived());
         assert!(binding_matches_reserved(4, v4.reserved_meta()));
@@ -971,7 +1281,9 @@ mod tests {
             ip: [0; 16],
             port: 5678,
             meta: pack_binding_meta(true, 10),
+            _pad: 0,
             last_seen: 200,
+            lease_state: LEASE_ACTIVE,
         };
         assert!(v6.is_short_lived());
         assert!(binding_matches_reserved(10, v6.reserved_meta()));

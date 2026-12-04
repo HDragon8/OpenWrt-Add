@@ -45,14 +45,15 @@ const NO_UCODE = UCODE ? false : 'no ucode binary (set UCODE=/path/to/ucode, e.g
    (no phy80211, #124) */
 const BRIDGES = [ 'br-lan', 'br-guest' ];
 const WIFI_NET = [ 'phy2g-ap0' ];
-/* Qualcomm qcawificfg80211's interfaces, named as their uci sections */
+/* Qualcomm qcawificfg80211's interfaces, named as their uci sections;
+   cfg80211 drives them too (phy80211) */
 const QCA_NET = [ 'ath0', 'ath1' ];
 const NETDEVS = [ 'eth0', 'ra0' ].concat(BRIDGES, WIFI_NET, QCA_NET);
 function fakeNet(dir, entries) {
 	const net = path.join(dir, 'net'), n = [].concat(entries, 0);
 	fs.mkdirSync(path.join(net, 'eth0'), { recursive: true });
 	fs.mkdirSync(path.join(net, 'ra0'));
-	QCA_NET.forEach(q => fs.mkdirSync(path.join(net, q)));
+	QCA_NET.forEach(q => fs.mkdirSync(path.join(net, q, 'phy80211'), { recursive: true }));
 	WIFI_NET.forEach(w => fs.mkdirSync(path.join(net, w, 'phy80211'), { recursive: true }));
 	BRIDGES.forEach((b, i) => {
 		fs.mkdirSync(path.join(net, b));
@@ -84,7 +85,7 @@ function spawnUcode(cases, source, entries, board) {
 		return spawnSync(UCODE, args, { encoding: 'utf8' });
 	} finally {
 		for (const f of [ file, plugin, boardFile ].concat(BRIDGES.map(b => path.join(dir, 'net', b, 'brforward')))) if (fs.existsSync(f)) fs.unlinkSync(f);
-		for (const d of BRIDGES.map(b => 'net/' + b).concat(WIFI_NET.map(w => 'net/' + w + '/phy80211'), WIFI_NET.map(w => 'net/' + w), QCA_NET.map(q => 'net/' + q), [ 'net/ra0', 'net/eth0', 'net', '' ])) if (fs.existsSync(path.join(dir, d))) fs.rmdirSync(path.join(dir, d));
+		for (const d of BRIDGES.map(b => 'net/' + b).concat(WIFI_NET.map(w => 'net/' + w + '/phy80211'), WIFI_NET.map(w => 'net/' + w), QCA_NET.map(q => 'net/' + q + '/phy80211'), QCA_NET.map(q => 'net/' + q), [ 'net/ra0', 'net/eth0', 'net', '' ])) if (fs.existsSync(path.join(dir, d))) fs.rmdirSync(path.join(dir, d));
 	}
 }
 
@@ -158,10 +159,21 @@ function runShim(cases) {
 			: c.method === 'wired' ? wiredShim(c)
 			: c.method === 'routes' ? { routes: shim.routes(c.lookup ?? null) }
 			: c.method === 'survey' ? { results: shim.survey((c.args || {}).device, (c.survey && typeof c.survey === 'object') ? c.survey[(c.args || {}).device] : null, d => WIFI_NET.includes(d)) }
+			: c.method === 'stations' ? { stations: shim.stations((c.args || {}).device, (c.args || {}).macs, c.wireless_uci ?? null, d => NETDEVS.includes(d),
+				d => WIFI_NET.includes(d) || QCA_NET.includes(d), mac => stationReply(c, (c.args || {}).device, mac)) }
 			: c.method === 'set_quiet' ? shim.setQuiet(cursor, c.args || {})
+			: c.method === 'set_port' ? shim.setPort(cursor, c.args || {})
 			: shim.setAlias(cursor, c.args || {});
 		return { status: 0, reply, sections: committed ? sections : orig, reverted };
 	});
+}
+
+/* a station's GET_STATION reply in a case, as the nl80211 double gives
+   it: none ('no stations') or 'never asked' stop the run */
+function stationReply(c, dev, mac) {
+	const r = c.stations === undefined ? 'no stations' : ((c.stations || {})[dev] || {})[mac];
+	if (r === 'no stations' || r === 'never asked') throw new Error(`station ${mac} of ${dev} where none may be asked`);
+	return r === undefined ? null : r;
 }
 
 /* ucode prints null object members; JSON.stringify keeps them too, but
@@ -173,6 +185,7 @@ const norm = v => JSON.parse(JSON.stringify(v));
 const MAC = '00:00:5e:00:53:21';
 const client = (sid, mac, name, icon) => Object.assign({ '.name': sid, '.type': 'client', '.anonymous': true, mac, name }, icon ? { icon } : {});
 const quietSec = (sid, mac) => ({ '.name': sid, '.type': 'quiet', '.anonymous': true, mac });
+const portSec = (sid, device, name, icon) => Object.assign({ '.name': sid, '.type': 'port', '.anonymous': true, device, name }, icon ? { icon } : {});
 
 /* names: [ input, ok, value ] as validateAlias sees them */
 const NAMES = [
@@ -448,6 +461,31 @@ const BEHAVIOUR = [
 	(() => { const s = []; for (let i = 0; i < 512; i++) s.push(client('s' + i, '02:00:5e:00:' + (i >> 8).toString(16).padStart(2, '0') + ':' + (i & 255).toString(16).padStart(2, '0'), 'n' + i)); return { method: 'set_quiet', sections: s, args: { mac: MAC, quiet: true } }; })()
 ];
 
+/* set_port (#196): a port section a device, beside the names; its icon a station's or 'ap' */
+const PORT_FULL = () => Array.from({ length: 64 }, (_, i) => portSec('p' + i, 'lan' + i, 'n' + i));
+const PORT_CASES = [
+	{ method: 'set_port', args: { device: 'lan3', name: '  Upstairs   access point ', icon: 'ap' } },
+	{ method: 'set_port', sections: [ client('a', MAC, 'TV'), portSec('p', 'lan3', 'Old', 'ap') ], args: { device: 'lan3', name: 'Desk switch', icon: '' } },
+	{ method: 'set_port', sections: [ portSec('p', 'lan3', 'One'), portSec('q', 'lan3', 'Two'), portSec('r', 'lan4', 'Other') ], args: { device: 'lan3', name: 'Only', icon: 'printer' } },
+	{ method: 'set_port', sections: [ portSec('p', 'lan3', 'One'), portSec('q', 'lan3', 'Two'), portSec('r', 'lan4', 'Other') ], args: { device: 'lan3', name: '' } },
+	{ method: 'set_port', sections: [ portSec('r', 'lan4', 'Other') ], args: { device: 'lan3' } },
+	{ method: 'set_port', args: { device: 'eth0.1', name: 'Switch' } },
+	/* what is no device's name, no name, no icon of a port */
+	{ method: 'set_port', args: { device: 'lan 3', name: 'x' } },
+	{ method: 'set_port', args: { device: 'x'.repeat(16), name: 'x' } },
+	{ method: 'set_port', args: { device: '', name: 'x' } },
+	{ method: 'set_port', args: { name: 'No device' } },
+	{ method: 'set_port', args: { device: 'lan3', name: 'a\u202eb' } },
+	{ method: 'set_port', args: { device: 'lan3', name: 'x'.repeat(49) } },
+	{ method: 'set_port', args: { device: 'lan3', name: 'x', icon: 'rocket' } },
+	{ method: 'set_port', args: { device: 'lan3', name: 'x' }, fail_commit: true },
+	/* refused by rpcd's argument policy, before the plugin */
+	{ method: 'set_port', args: { device: 5, name: 'x' } },
+	{ method: 'set_port', args: { device: 'lan3', name: 'x', mac: MAC } },
+	/* 64 at most; one of them can still be renamed */
+	{ method: 'set_port', sections: PORT_FULL(), args: { device: 'wan', name: 'x' } },
+	{ method: 'set_port', sections: PORT_FULL(), args: { device: 'lan7', name: 'Seven' } }
+];
 const NAME_CASES = NAMES.map(([ n ]) => ({ method: 'set_alias', args: { mac: MAC, name: n } }));
 const MAC_CASES = MACS.map(m => ({ method: 'set_alias', args: { mac: m, name: 'x' } }));
 /* survey: a channel survey dump as ucode's nl80211 gives it
@@ -523,7 +561,64 @@ const VLAN_CASES = [
 		ifaces: [ nlIf('constructor', 3, AP_ADDR, 0), nlIf('v1', 4, AP_ADDR, 0), nlIf('__proto__', 3, '02:00:5e:00:53:b0', 0), nlIf('v2', 4, '02:00:5e:00:53:b0', 0),
 			nlIf('toString', 3, '02:00:5e:00:53:b1', 0), nlIf('v3', 4, '02:00:5e:00:53:b1', 0) ] }
 ];
-const ALL = BEHAVIOUR.concat(NAME_CASES, MAC_CASES, SURVEY_CASES, QCA_CASES, VLAN_CASES, NEIGH_CASES);
+/* stations: one station's NL80211_CMD_GET_STATION reply as ucode's nl80211
+   gives it, with the sta_info QSDK 12.5's qcawificfg80211 answers (32-bit
+   byte counters, no rx_bytes64 or tx_bytes64); its station dump answers
+   nothing, so iwinfo's assoclist has 0 bytes for every station */
+const STA = [ 1, 2, 3, 4, 5, 6, 7, 8 ].map(i => '00:00:5e:00:53:0' + i);
+const staReply = (rx, tx, rxp, txp, extra) => ({ ifindex: 9, dev: 'ath0', mac: STA[0], generation: 3, sta_info: Object.assign({
+	inactive_time: 120, rx_bytes: rx, tx_bytes: tx, rx_packets: rxp, tx_packets: txp, tx_retries: 3, tx_failed: 0, rx_drop_misc: 0,
+	signal: -52, signal_avg: -53, chain_signal_avg: [ -54, -56 ], connected_time: 3600, assoc_at_boottime: 4000000000,
+	bss_param: { dtim_period: 2, beacon_interval: 100 }, sta_flags: { authorized: true }, rx_bitrate: { bitrate32: 12010 }, tx_bitrate: { bitrate32: 24020 } }, extra) });
+const stationsOf = (device, macs, replies, extra) => Object.assign({ method: 'stations', args: { device, macs }, wireless_uci: QCA }, replies ? { stations: replies } : {}, extra);
+/* QCA with ath0 on a PPE VP of type vp (ppe_vp: 2 active, 3 DS) and a
+   qcawifi section with ppe_ds_enable ds (none when null), as QSDK 12.5
+   writes them on a BE10000 */
+const qcaDs = (vp, ds) => QCA.map(x => x['.name'] === 'ath0' ? Object.assign({}, x, { ppe_vp: vp }) : x)
+	.concat(ds == null ? [] : [ { '.name': 'qcawifi', '.type': 'qcawifi', ppe_ds_enable: ds, ppeds_wifi_soc_cfg: '0xff' } ]);
+const MANY_STA = Array.from({ length: 200 }, (_, i) => '02:00:5e:00:' + (i >> 8).toString(16).padStart(2, '0') + ':' + (i & 255).toString(16).padStart(2, '0'));
+const STATION_CASES = [
+	/* 0: a MAC as iwinfo or a browser writes it; a station that left (no reply) is left out */
+	stationsOf('ath0', [ '00:00:5E:00:53:01', '00-00-5e-00-53-02', STA[2] ],
+		{ ath0: { [STA[0]]: staReply(4123456789, 987654321, 3200000, 2900000), [STA[1]]: staReply(0, 66, 0, 1), [STA[2]]: null } }),
+	/* 1: 64-bit byte counters, where a driver has them */
+	stationsOf('ath0', [ STA[0] ], { ath0: { [STA[0]]: staReply(705032704, 1, 2, 3, { rx_bytes64: 5000000000, tx_bytes64: 1 }) } }),
+	/* 2: what is no counter: a fraction, below 0, text, null, past 2^53 - 1, a reply or sta_info of another shape */
+	stationsOf('ath0', STA, { ath0: {
+		[STA[0]]: staReply(1.5, -1, '7', null), [STA[1]]: { sta_info: [ 1, 2 ] }, [STA[2]]: true, [STA[3]]: 'junk', [STA[4]]: [ staReply(1, 1, 1, 1) ],
+		[STA[5]]: staReply(9007199254740992, 9007199254740991, 1, 1), [STA[6]]: { sta_info: { rx_bytes: 10 } }, [STA[7]]: { sta_info: { rx_bytes64: 'x', rx_bytes: 5 } } } }),
+	/* 3: each unicast MAC once; a group address, the broadcast one and what is no MAC are never asked */
+	stationsOf('ath0', [ STA[0], '00:00:5E:00:53:01', '01:00:5e:00:53:01', 'ff:ff:ff:ff:ff:ff', 'junk', 5, null, [ STA[0] ], { mac: STA[0] }, '' ],
+		{ ath0: { [STA[0]]: staReply(1, 2, 3, 4), '01:00:5e:00:53:01': 'never asked', 'ff:ff:ff:ff:ff:ff': 'never asked' } }),
+	/* 4: at most MAX_STATIONS, the first ones */
+	stationsOf('ath0', MANY_STA, { ath0: Object.fromEntries(MANY_STA.map((m, i) => [ m, i < 128 ? staReply(i, i, i, i) : 'never asked' ])) }),
+	/* 5: none to ask */
+	stationsOf('ath0', [], {}),
+	/* 6: ath1 is named by its second section's ifname */
+	stationsOf('ath1', [ STA[0] ], { ath1: { [STA[0]]: staReply(10, 20, 1, 2) } }),
+	/* 7-8: Wi-Fi DS turned off in the qcawifi section, or the interface on an active VP: asked */
+	stationsOf('ath0', [ STA[0] ], { ath0: { [STA[0]]: staReply(1, 2, 3, 4) } }, { wireless_uci: qcaDs('3', '0') }),
+	stationsOf('ath0', [ STA[0] ], { ath0: { [STA[0]]: staReply(1, 2, 3, 4) } }, { wireless_uci: qcaDs('2', '1') }),
+	/* 9-10: Wi-Fi DS (ppe_vp 3), on by default or by the qcawifi section: never asked */
+	stationsOf('ath0', [ STA[0] ], null, { wireless_uci: qcaDs('3', null) }),
+	stationsOf('ath0', [ STA[0] ], null, { wireless_uci: qcaDs('3', '1') }),
+	/* not asked (the nl80211 double stops the run if it is): an interface
+	   of no qcawificfg80211 radio, no wireless config, a device cfg80211
+	   does not drive, or not an interface name */
+	stationsOf('phy2g-ap0', [ STA[0] ]),
+	stationsOf('ath0', [ STA[0] ], null, { wireless_uci: MTK }),
+	stationsOf('ath0', [ STA[0] ], null, { wireless_uci: null }),
+	stationsOf('ath0', [ STA[0] ], null, { wireless_uci: QCA.map(x => x.type === 'qcawificfg80211' ? Object.assign({}, x, { type: 'mac80211' }) : x) }),
+	stationsOf('ra0', [ STA[0] ]), stationsOf('eth0', [ STA[0] ]), stationsOf('br-lan', [ STA[0] ]), stationsOf('nope0', [ STA[0] ]),
+	stationsOf('..', [ STA[0] ]), stationsOf('.', [ STA[0] ]), stationsOf('../net/ath0', [ STA[0] ]), stationsOf('ath0/', [ STA[0] ]),
+	stationsOf('', [ STA[0] ]), stationsOf('x'.repeat(16), [ STA[0] ]),
+	{ method: 'stations', args: { macs: [ STA[0] ] }, wireless_uci: QCA },
+	{ method: 'stations', args: { device: 'ath0' }, wireless_uci: QCA },
+	/* rpcd's argument check */
+	stationsOf(5, [ STA[0] ]), stationsOf('ath0', STA[0]), stationsOf('ath0', { [STA[0]]: true }),
+	{ method: 'stations', args: { device: 'ath0', macs: [ STA[0] ], extra: 'x' }, wireless_uci: QCA }
+];
+const ALL = BEHAVIOUR.concat(NAME_CASES, MAC_CASES, SURVEY_CASES, QCA_CASES, VLAN_CASES, NEIGH_CASES, STATION_CASES, PORT_CASES);
 
 /* -------------------------------------------------------------- tests */
 
@@ -575,6 +670,34 @@ test('stand-in: set_alias keeps one section per MAC, caps at 512, refuses bad in
 	for (const x of r.slice(0, 21)) for (const s of x.sections) {
 		assert.equal(s['.type'], 'client');
 		assert.ok(names.validateAlias(s.name).ok, 'stored names pass validateAlias');
+	}
+});
+
+test('stand-in: set_port keeps one section a device, caps at 64, refuses bad input; names.js takes the same devices and icons', () => {
+	const r = runShim(PORT_CASES);
+	assert.deepEqual(r[0].reply, { ok: true, op: 'add', device: 'lan3' });
+	assert.deepEqual(r[0].sections, [ portSec('cfg000001', 'lan3', 'Upstairs access point', 'ap') ]);
+	assert.deepEqual([ r[1].reply, r[1].sections ], [ { ok: true, op: 'set', device: 'lan3' }, [ client('a', MAC, 'TV'), portSec('p', 'lan3', 'Desk switch') ] ], 'the icon removed, a station\'s name untouched');
+	assert.deepEqual(r[2].sections, [ portSec('p', 'lan3', 'Only', 'printer'), portSec('r', 'lan4', 'Other') ], 'its duplicates dropped');
+	assert.deepEqual([ r[3].reply, r[3].sections ], [ { ok: true, op: 'delete', device: 'lan3' }, [ portSec('r', 'lan4', 'Other') ] ]);
+	assert.deepEqual(r[4].reply, { ok: true, op: 'none', device: 'lan3' }, 'no name removes, and there was none');
+	assert.deepEqual(r[5].sections, [ portSec('cfg000001', 'eth0.1', 'Switch') ], 'a VLAN\'s device is a device');
+	assert.deepEqual(r.slice(6, 13).map(x => x.reply.error), [ 'invalid-device', 'invalid-device', 'invalid-device', 'invalid-device', 'invalid-name', 'name-too-long', 'invalid-icon' ]);
+	assert.deepEqual([ r[13].reply, r[13].sections, r[13].reverted ], [ { ok: false, error: 'failed' }, [], true ], 'a failed commit drops the pending change');
+	assert.deepEqual(r.slice(14, 16).map(x => x.status), [ 2, 2 ]);
+	assert.deepEqual([ r[16].reply, r[16].sections.length ], [ { ok: false, error: 'too-many' }, 64 ]);
+	assert.deepEqual([ r[17].reply, r[17].sections.length, r[17].sections[7].name ], [ { ok: true, op: 'set', device: 'lan7' }, 64, 'Seven' ]);
+	assert.equal(shim.MAX_PORT_NAMES, names.PORT_MAX);
+	/* what the page offers and reads is what the plugin stores */
+	for (const d of [ 'lan3', 'eth0.1', 'x'.repeat(15), 'x'.repeat(16), 'lan 3', '', 'a/b', 5, null ]) {
+		const ok = typeof d === 'string' && runShim([ { method: 'set_port', args: { device: d, name: 'x' } } ])[0].reply.ok === true;
+		assert.equal(names.validPortDev(d), ok, JSON.stringify(d));
+	}
+	for (const ic of names.PORT_ICONS.concat([ 'rocket', 'AP' ]))
+		assert.equal(runShim([ { method: 'set_port', args: { device: 'lan3', name: 'x', icon: ic } } ])[0].reply.ok, names.validPortIcon(ic) === ic, ic);
+	for (const x of r) for (const sec of x.sections.filter(q => q['.type'] === 'port')) {
+		assert.ok(names.validateAlias(sec.name).ok && names.validPortDev(sec.device), 'stored names and devices pass names.js');
+		assert.deepEqual(Object.keys(names.portMap([ sec ])), [ sec.device ], 'and are read back by portMap');
 	}
 });
 
@@ -665,6 +788,33 @@ test('stand-in: survey keeps each channel with a noise value, and asks nothing o
 	const m = load('vantage.model').build({ wifi: { radio0: { up: true, config: { band: '2g' }, interfaces: [ { ifname: 'phy2g-ap0', config: { mode: 'ap' } } ] } },
 		iwinfo: { 'phy2g-ap0': { channel: 6, frequency: 2437, noise: -95 } }, survey: { 'phy2g-ap0': r[0].reply.results } });
 	assert.equal(m.radios[0].noiseRaw, -110, 'the survey\'s noise floor, as the plugin gives it');
+});
+
+test('stand-in: stations asks a qcawificfg80211 interface\'s driver for each station once, never with a dump, and keeps whole counters only', () => {
+	const r = runShim(STATION_CASES);
+	assert.deepEqual(r[0].reply, { stations: {
+		[STA[0]]: { rx_bytes: 4123456789, tx_bytes: 987654321, rx_packets: 3200000, tx_packets: 2900000 },
+		[STA[1]]: { rx_bytes: 0, tx_bytes: 66, rx_packets: 0, tx_packets: 1 }
+	} }, 'by the normalised MAC; a station without a reply left out');
+	assert.deepEqual(r[1].reply.stations[STA[0]], { rx_bytes: 5000000000, tx_bytes: 1, rx_packets: 2, tx_packets: 3 }, 'the 64-bit byte counters over the 32-bit ones');
+	assert.deepEqual(r[2].reply, { stations: {
+		[STA[5]]: { tx_bytes: 9007199254740991, rx_packets: 1, tx_packets: 1 },
+		[STA[6]]: { rx_bytes: 10 },
+		[STA[7]]: { rx_bytes: 5 }
+	} }, 'only integers from 0 to 2^53 - 1; a station with none left out');
+	assert.deepEqual(r[3].reply, { stations: { [STA[0]]: { rx_bytes: 1, tx_bytes: 2, rx_packets: 3, tx_packets: 4 } } });
+	assert.equal(Object.keys(r[4].reply.stations).length, shim.MAX_STATIONS, 'at most MAX_STATIONS');
+	assert.deepEqual(Object.keys(r[4].reply.stations), MANY_STA.slice(0, shim.MAX_STATIONS));
+	assert.deepEqual(r[5].reply, { stations: {} });
+	assert.deepEqual(r[6].reply, { stations: { [STA[0]]: { rx_bytes: 10, tx_bytes: 20, rx_packets: 1, tx_packets: 2 } } });
+	for (const x of r.slice(7, 9)) assert.deepEqual(x.reply, { stations: { [STA[0]]: { rx_bytes: 1, tx_bytes: 2, rx_packets: 3, tx_packets: 4 } } }, 'no Wi-Fi DS on the interface');
+	for (const x of r.slice(9, 27)) assert.deepEqual([ x.status, x.reply ], [ 0, { stations: {} } ]);
+	assert.deepEqual(r.slice(27).map(x => x.status), [ 2, 2, 2, 2 ], 'rpcd refuses a number, a string or an object for an array, an unknown argument');
+	for (const x of r) for (const c of Object.values((x.reply || {}).stations || {}))
+		for (const v of Object.values(c)) assert.ok(Number.isSafeInteger(v) && v >= 0, JSON.stringify(c));
+	/* the replay has no nl80211: no stations, and the view keeps iwinfo's counters */
+	assert.deepEqual(shim.call({}, 'stations', { device: 'ath0', macs: [ STA[0] ] }), { result: [ 0, { stations: {} } ] });
+	assert.deepEqual(shim.call({}, 'stations', { device: 'ath0', macs: STA[0] }), { result: [ 2 ] });
 });
 
 test('stand-in: wired keeps the hosts the bridges learned, with port, VLAN and seconds since heard', () => {
@@ -1075,7 +1225,7 @@ test('ucode plugin: a name over 1152 bytes is refused before it is decoded', { s
 	assert.deepEqual(runShim(cases).map(x => x.reply), out.map(x => x.reply));
 });
 
-test('ucode plugin: the test doubles stop a copy that writes wireless, reads another config, calls another object or writes over netlink', { skip: NO_UCODE }, () => {
+test('ucode plugin: the test doubles stop a copy that writes wireless, reads another config, calls another object, writes over netlink or asks for a station', { skip: NO_UCODE }, () => {
 	const src = fs.readFileSync(PLUGIN, 'utf8'), at = '\tlet wl = cursor();\n';
 	assert.ok(src.includes(at), 'insertion point');
 	const MUTANTS = {
@@ -1086,7 +1236,9 @@ test('ucode plugin: the test doubles stop a copy that writes wireless, reads ano
 		'another ubus call': "connect().call('file', 'read', { path: '/etc/shadow' });",
 		'a netlink write': 'rtnl.request(rtnl.const.RTM_DELNEIGH, 0, { family: rtnl.const.AF_BRIDGE });',
 		'a survey where none was asked for': "nl80211.request(nl80211.const.NL80211_CMD_GET_SURVEY, nl80211.const.NLM_F_DUMP, { dev: 'phy2g-ap0' });",
-		'another nl80211 request': 'nl80211.request(nl80211.const.NL80211_CMD_SET_INTERFACE, 0, { dev: \'phy2g-ap0\', iftype: 2 });'
+		'another nl80211 request': 'nl80211.request(nl80211.const.NL80211_CMD_SET_INTERFACE, 0, { dev: \'phy2g-ap0\', iftype: 2 });',
+		'a station dump': 'nl80211.request(nl80211.const.NL80211_CMD_GET_STATION, nl80211.const.NLM_F_DUMP, { dev: \'ath0\' });',
+		'a station where none was asked for': 'nl80211.request(nl80211.const.NL80211_CMD_GET_STATION, 0, { dev: \'ath0\', mac: \'00:00:5e:00:53:01\' });'
 	};
 	const run = [ BEHAVIOUR[24], BEHAVIOUR[0] ];      /* the config fallback and an alias write */
 	const ok = spawnUcode(run, src);

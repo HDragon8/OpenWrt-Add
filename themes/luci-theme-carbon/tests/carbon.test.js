@@ -10,13 +10,14 @@ const vm = require('node:vm');
 const source = fs.readFileSync('htdocs/luci-static/carbon/carbon.js', 'utf8');
 const brands = fs.readFileSync('htdocs/luci-static/carbon/brands.js', 'utf8');
 
-function load({ lang = 'en', src = '/luci-static/carbon/carbon.js?v=1.2.3-r4', catalogue = null, luciTr = null } = {}) {
+function load({ lang = 'en', src = '/luci-static/carbon/carbon.js?v=1.2.3-r4', catalogue = null, luciTr = null, location } = {}) {
 	const classes = new Set();
 	const element = () => ({
 		setAttribute() {}, getAttribute: () => null, classList: { toggle() {}, contains: () => false, add() {}, remove() {} },
 		addEventListener() {}, appendChild() {}, style: { setProperty() {} }
 	});
 	const window = {
+		location,
 		localStorage: { getItem: () => null, setItem() {} },
 		matchMedia: () => ({ matches: false, addEventListener() {} }),
 		addEventListener() {},
@@ -45,6 +46,13 @@ test('version comes from the ?v= parameter the theme header adds', () => {
 	assert.equal(load().version, '1.2.3-r4');
 	assert.equal(load({ src: '/luci-static/carbon/carbon.js' }).version, 'dev');
 	assert.equal(load({ src: '/x/carbon.js?v=<script>' }).version, 'dev');
+});
+
+test('the theme remembers the initial entry before a firmware view rewrites the URL', () => {
+	const location = { pathname: '/cgi-bin/luci/' };
+	const C = load({ location });
+	location.pathname = '/cgi-bin/luci/admin/quickstart';
+	assert.equal(C.initialPath, '/cgi-bin/luci/');
 });
 
 test('bundled catalogue first, then LuCI catalogues, then English; placeholders fill in order', () => {
@@ -401,7 +409,7 @@ test('Docker uses the whale icon and its pages get their own icons', () => {
 		['sliders', 'gauge', 'box', 'layers', 'nodes', 'disk', 'pulse']);
 	/* the same names elsewhere keep the general rules */
 	assert.equal(C.pageIcon('overview', 'status'), 'gauge');
-	assert.equal(C.pageIcon('images', 'services'), 'dot');
+	assert.equal(C.pageIcon('images', 'services'), 'carbon');
 	assert.equal(C.pageIcon('podman-containers'), 'box');
 	assert.match(C.icon('docker'), /<rect /);
 	assert.notEqual(C.icon('nodes'), C.icon('nonexistent'));
@@ -420,8 +428,39 @@ test('DAE family plugins reuse the proxy send sidebar icon', () => {
 	const C = load();
 	for (const name of ['dae', 'daed', 'daed-next', 'daeuniverse'])
 		assert.equal(C.pageIcon(name, 'services'), 'send');
-	assert.equal(C.pageIcon('daemon', 'services'), 'dot');
+	assert.equal(C.pageIcon('daemon', 'services'), 'carbon');
 	assert.notEqual(C.icon('send'), C.icon('nonexistent'));
+});
+
+test('iStore, FastNet and unmapped plugins have icons in the Simple and Pro menus', () => {
+	const { C, document } = createDashboardEnv({ withTopology: false });
+	const nav = document.createElement('nav');
+	document.getElementById = (id) => id === 'topmenu' ? nav : null;
+	const node = (path, title, children = []) => ({
+		name: path.split('/').pop(), path, title, url: '/' + path, children
+	});
+	const categories = [
+		node('admin/store', 'iStore'),
+		node('admin/extras', 'Extras'),
+		node('admin/system', 'System', [node('admin/system/opkg', 'Software')]),
+		node('admin/services', 'Services', [
+			node('admin/services/fastnet', 'FastNet'),
+			node('admin/services/homebox', 'HomeBox')
+		])
+	];
+	const icons = {
+		store: 'box', extras: 'carbon', 'system/opkg': 'box',
+		'services/fastnet': 'gauge', 'services/homebox': 'carbon'
+	};
+	C.store.set('carbon.simpleMenu', C.simpleMenu.encodeAttr({ common: Object.keys(icons), system: [] }));
+	for (const mode of ['simple', 'pro']) {
+		C.mode.set(mode);
+		C.renderNav({ root: 'admin', activePath: ['admin', 'store'], categories, url: (path) => '/' + path });
+		for (const [path, icon] of Object.entries(icons)) {
+			const link = nav.querySelector('a[href="/admin/' + path + '"]');
+			assert.equal(link.firstChild.innerHTML, C.icon(icon), mode + ' menu: ' + path);
+		}
+	}
 });
 
 test('dashboard layout defaults, UCI serialization and attribute round-trip', () => {

@@ -38,6 +38,7 @@ var callBootstrapDefault = rpc.declare({
 var callBootstrapTaskStatus = rpc.declare({
 	object: 'localclash',
 	method: 'task_status',
+	reject: true,
 	expect: { '': {} }
 });
 
@@ -352,14 +353,44 @@ function showTaskModal(title, cancellable, options) {
 		}
 	}, [ _('关闭') ]);
 
-	ui.showModal(title, [
-		statusLine,
-		logOutput,
-		resultOutput,
-		E('div', { 'class': 'right' }, [ copyButton, cancelButton, closeButton ])
-	]);
+	var minimize = options && options.oneClickUpdate ? E('button', {
+		'type': 'button',
+		'class': 'btn',
+		'click': hide
+	}, [ _('最小化') ]) : null;
+	var actions = [ copyButton, cancelButton ];
+	if (minimize)
+		actions.unshift(minimize);
+	actions.push(closeButton);
+	var visible = false;
+	var content = [ statusLine, logOutput, resultOutput, E('div', { 'class': 'right' }, actions) ];
+
+	function show() {
+		ui.showModal(title, content);
+		visible = true;
+	}
+
+	function isVisible() {
+		return visible && statusLine.isConnected;
+	}
+
+	function hide() {
+		if (isVisible())
+			ui.hideModal();
+		visible = false;
+	}
+
+	if (!(options && options.initiallyMinimized))
+		show();
 
 	return {
+		show: show,
+		isVisible: isVisible,
+		minimize: hide,
+		finish: function() {
+			if (minimize)
+				minimize.remove();
+		},
 		logOutput: logOutput,
 		statusLine: statusLine,
 		resultOutput: resultOutput,
@@ -375,10 +406,26 @@ function trackTask(title, startPromise, options) {
 	var modal = showTaskModal(title, options.cancellable !== false, options);
 	var taskId = options.task && options.task.task_id;
 	var logs;
+	var trackingError = null;
+	var lastPhase = options.task && options.task.update_phase;
+
+	if (options.oneClickUpdate) {
+		modal.reopen = function() {
+			if (modal.isVisible())
+				return;
+			modal.logOutput.textContent = _('正在读取最新任务日志…');
+			modal.show();
+			showProgress();
+			if (logs)
+				logs.refresh();
+		};
+		oneClickUpdateModal = modal;
+		updateOneClickUpdateButton(options.task || { task: 'one_click_update', running: true });
+	}
 
 	function showProgress() {
 		var elapsed = Math.max(0, Math.round((Date.now() - startedAt) / 1000));
-		modal.statusLine.textContent = options.resume ? formatText(_('正在恢复任务进度，已等待 %s 秒。'), elapsed) : formatText(_('任务执行中，已等待 %s 秒。'), elapsed);
+		modal.statusLine.textContent = formatText(_('任务已执行 %s 秒。'), elapsed);
 	}
 
 	function showLogError(err) {
@@ -389,8 +436,18 @@ function trackTask(title, startPromise, options) {
 
 	function waitForTaskCompletion() {
 		return callBootstrapTaskStatus().then(function(task) {
+			if (options.oneClickUpdate && (!task || task.task !== 'one_click_update'))
+				throw new Error(_('任务记录已变化，请查看最近任务结果。'));
 			if (taskId && (!task || task.task_id !== taskId))
 				throw new Error(_('任务记录已变化，请查看最近任务结果并核对运行时状态。'));
+			if (task && task.started_at > 0)
+				startedAt = task.started_at * 1000;
+			if (options.oneClickUpdate) {
+				if (task.running && task.update_phase && !lastPhase)
+					modal.minimize();
+				lastPhase = task.update_phase || lastPhase;
+				updateOneClickUpdateButton(Object.assign({}, task, { update_phase: lastPhase }));
+			}
 			if (task && task.cancellable === false)
 				modal.cancelButton.style.display = 'none';
 			if (task && task.done)
@@ -409,11 +466,13 @@ function trackTask(title, startPromise, options) {
 	}
 
 	return Promise.resolve(startPromise).then(function(result) {
+		if (options.oneClickUpdate && result && result.started === false && !options.resume)
+			throw new Error(result.summary || _('另一个任务正在执行。'));
 		if (result && result.task_id)
 			taskId = result.task_id;
 		if (result && result.cancellable === false)
 			modal.cancelButton.style.display = 'none';
-		logs = taskLogs.monitor(modal.logOutput, showProgress, showLogError);
+		logs = taskLogs.monitor(modal.logOutput, showProgress, showLogError, options.oneClickUpdate ? modal.isVisible : null);
 		if (result && (result.started || result.running)) {
 			logs.start();
 			return waitForTaskCompletion();
@@ -432,6 +491,7 @@ function trackTask(title, startPromise, options) {
 		return finalLogs;
 	}).catch(function(err) {
 		var finalLogs = logs && logs.finish();
+		trackingError = err;
 		if (!logs)
 			modal.logOutput.textContent = _('任务未启动。');
 
@@ -439,18 +499,33 @@ function trackTask(title, startPromise, options) {
 		modal.resultOutput.textContent = JSON.stringify({ ok: false, message: err.message || String(err) }, null, 2);
 		modal.cancelButton.disabled = true;
 		return finalLogs;
+	}).finally(function() {
+		if (options.oneClickUpdate) {
+			modal.finish();
+			if (oneClickUpdateModal !== modal)
+				return;
+			oneClickUpdateModal = null;
+			refreshOverviewStatus().catch(showError);
+			if (trackingError && !modal.isVisible())
+				ui.addNotification(null, E('p', {}, modal.statusLine.textContent), 'error');
+		}
 	});
 }
 
 var taskResumeChecked = false;
+var oneClickUpdateModal = null;
 
 function resumeTaskIfNeeded(task) {
-	if (taskResumeChecked || !task || !task.task || task.task === 'pool_capability' || task.running !== true)
+	if (oneClickUpdateModal || !task || !task.task || task.task === 'pool_capability' || task.running !== true)
+		return Promise.resolve();
+	if (taskResumeChecked && task.task !== 'one_click_update')
 		return Promise.resolve();
 	taskResumeChecked = true;
 
 	return trackTask(taskLabel(task), Promise.resolve({ started: true }), {
 		resume: true,
+		oneClickUpdate: task.task === 'one_click_update',
+		initiallyMinimized: task.task === 'one_click_update',
 		task: task,
 		startedAt: task.started_at || 0,
 		cancellable: task.cancellable !== false
@@ -487,14 +562,31 @@ function liveTaskButton(label, handler, extraClass, options) {
 	}, [ label ]);
 }
 
-function recentTaskButton() {
-	return liveTaskButton(_('查看最近任务'), function() {
-		return callBootstrapTaskStatus().then(function(task) {
-			if (!task || !task.task)
-				return { ok: false, message: _('暂无任务记录。') };
-			return task.done ? task.result : task;
-		});
-	}, null, { cancellable: false });
+function recentTaskButton(label, extraClass) {
+	label = label || _('查看最近任务');
+	return E('button', {
+		'type': 'button',
+		'class': 'btn cbi-button localclash-button ' + (extraClass || ''),
+		'click': function(ev) {
+			var button = ev.currentTarget;
+			if (oneClickUpdateModal)
+				return oneClickUpdateModal.reopen();
+			if (button.disabled)
+				return;
+			button.disabled = true;
+			return callBootstrapTaskStatus().then(function(task) {
+				// Overview status can attach the live update while this read is pending.
+				if (oneClickUpdateModal)
+					return oneClickUpdateModal.reopen();
+				if (!task || !task.task)
+					return trackTask(label, { ok: false, message: _('暂无任务记录。') }, { cancellable: false });
+				return trackTask(taskLabel(task), task.done ? task.result : task, {
+					task: task, startedAt: task.started_at, cancellable: false,
+					oneClickUpdate: task.running === true && task.task === 'one_click_update'
+				});
+			}).catch(function(err) { showError(err); }).finally(function() { button.disabled = false; });
+		}
+	}, [ label ]);
 }
 
 function commandButton(label, handler, extraClass, options) {
@@ -965,8 +1057,10 @@ function refreshOverviewStatus() {
 		callBootstrapTaskStatus().catch(function(err) {
 			return { ok: false, running: false, done: false, message: err.message || String(err) };
 		}).then(function(task) {
-			updateOneClickUpdateButton(task);
-			resumeTaskIfNeeded(task);
+			if (!oneClickUpdateModal) {
+				updateOneClickUpdateButton(task);
+				resumeTaskIfNeeded(task);
+			}
 			return task;
 		})
 	]).then(function(results) {
@@ -992,7 +1086,7 @@ function refreshOverviewStatus() {
 		replaceContent('localclash-overview-summary-body', data.ok === false ? summaryErrorTable(statusFailureMessage(data)) : summaryTable(data, takeover, task, state));
 		return Promise.all([
 			data.ok === false ? null : refreshTakeoverStatus(data, task, state),
-			refreshOneClickUpdateCheck(lastOverviewStatusData)
+			refreshOneClickUpdateCheck(lastOverviewStatusData, !!oneClickUpdateModal || (task.running && task.task === 'one_click_update'))
 		]);
 	});
 }
@@ -1100,9 +1194,7 @@ function statePanelActions(state) {
 		return [ liveTaskButton(_('启动并接管'), callRuntimeStartTakeover, 'cbi-button-apply') ];
 
 	if (state.id === 'task_running')
-		return [ liveTaskButton(_('查看任务输出'), function() {
-			return { ok: true, started: true, running: true };
-		}, 'cbi-button-apply', { cancellable: false }) ];
+		return [ recentTaskButton(_('查看任务输出'), 'cbi-button-apply') ];
 
 	if (state.id === 'status_failed')
 		return [
@@ -1212,7 +1304,7 @@ function oneClickUpdateHandler() {
 }
 
 function oneClickUpdateButton() {
-	var button = liveTaskButton(_('一键更新'), oneClickUpdateHandler, 'cbi-button-apply');
+	var button = liveTaskButton(_('一键更新'), oneClickUpdateHandler, 'cbi-button-apply', { oneClickUpdate: true });
 	button.id = 'localclash-one-click-update-button';
 	button.disabled = true;
 	return button;
@@ -1262,8 +1354,19 @@ function oneClickUpdateSection() {
 				E('span', { 'id': 'localclash-current-versions' }, [ _('正在读取当前版本…') ]),
 				E('span', { 'id': 'localclash-one-click-update-status', 'class': 'localclash-muted' }, [ _('正在检查更新…') ])
 			]),
-			oneClickUpdateButton()
+			oneClickUpdateButton(),
+			E('button', {
+				'id': 'localclash-one-click-update-progress',
+				'type': 'button',
+				'class': 'btn cbi-button localclash-button',
+				'style': 'display:none',
+				'click': function() {
+					if (oneClickUpdateModal)
+						oneClickUpdateModal.reopen();
+				}
+			}, [ _('查看进度') ])
 		]),
+		E('p', { 'id': 'localclash-update-task-status', 'role': 'status', 'style': 'display:none' }),
 		E('details', { 'class': 'localclash-inline-details' }, [
 			E('summary', {}, [ _('更新范围与策略选项') ]),
 			E('div', { 'class': 'localclash-details-body' }, [
@@ -1316,12 +1419,39 @@ function updateCheckStatus(name, check) {
 
 function updateOneClickUpdateButton(task) {
 	var button = document.getElementById('localclash-one-click-update-button');
+	var progress = document.getElementById('localclash-one-click-update-progress');
+	var status = document.getElementById('localclash-update-task-status');
+	var update = task && task.task === 'one_click_update';
+	var running = update && task.running === true;
+
+	if (progress && button) {
+		progress.style.display = running ? '' : 'none';
+		button.style.display = running ? 'none' : '';
+	}
+	if (status) {
+		var message = '';
+		if (running) {
+			message = task.update_phase ? _('必要材料已经准备就绪，进入后台继续完成自动化更新任务。') : _('后台更新中 · 正在下载和准备更新材料。');
+			if (task.update_phase === 'pools')
+				message += _(' 正在准备线路池。');
+			if (task.update_phase === 'validating')
+				message += _(' 正在验证配置。');
+			if (task.update_phase === 'applying')
+				message += _(' 正在应用更新。');
+		} else if (update && task.done) {
+			var result = task.result || {};
+			message = result.ok === true ? (result.summary || _('更新完成。')) :
+				formatText(_('更新失败：%s'), result.message || result.code || _('请查看最近任务日志。'));
+		}
+		status.textContent = message;
+		status.style.display = message ? '' : 'none';
+	}
 
 	if (button && button.getAttribute('aria-busy') !== 'true')
 		button.disabled = !!(task && task.running === true);
 }
 
-function refreshOneClickUpdateCheck(data) {
+function refreshOneClickUpdateCheck(data, updating) {
 	var versions = document.getElementById('localclash-current-versions');
 	var status = document.getElementById('localclash-one-click-update-status');
 	var names = [ _('LuCI 界面'), _('localClash 核心') ];
@@ -1331,6 +1461,10 @@ function refreshOneClickUpdateCheck(data) {
 		return Promise.resolve();
 	if (versions)
 		versions.textContent = currentVersionsSummary(data);
+	if (updating) {
+		status.textContent = _('更新完成后检查版本。');
+		return Promise.resolve();
+	}
 	if (!data) {
 		status.textContent = _('状态数据未加载');
 		return Promise.resolve();

@@ -82,7 +82,7 @@ return view.extend({
 		var m, s, o;
 
 		m = new form.Map('flowcone', _('FlowCone'),
-			_('RFC 4787 Full-Cone NAT based on eBPF and TCX.'));
+			_('UDP Full-Cone NAT based on eBPF and TCX (RFC 4787 EIM/EIF; hairpin unsupported; out-of-order fragments not guaranteed).'));
 
 		s = m.section(form.NamedSection, '_status');
 		s.render = function () {
@@ -113,15 +113,17 @@ return view.extend({
 				}
 			}, _('Reload Service'));
 
-			var section = E('fieldset', { 'class': 'cbi-section' }, [
-				E('legend', {}, _('Status')),
-				E('div', { 'class': 'cbi-value' }, [
-					E('label', { 'class': 'cbi-value-title' }, _('Running Status')),
-					E('div', { 'class': 'cbi-value-field' }, [
-						statusEl,
-						reloadBtn
+			var section = E('div', { 'class': 'cbi-section' }, [
+				E('h3', {}, _('Status')),
+				E('div', { 'class': 'cbi-section-node' }, [
+					E('div', { 'class': 'cbi-value' }, [
+						E('label', { 'class': 'cbi-value-title' }, _('Running Status')),
+						E('div', { 'class': 'cbi-value-field' }, [
+							statusEl,
+							reloadBtn
+						])
 					])
-				]),
+				])
 			]);
 
 			updateStatus(status, statusEl);
@@ -149,7 +151,7 @@ return view.extend({
 		o.rmempty = false;
 
 		o = s.option(form.Flag, 'enable_v6', _('IPv6 Full-Cone'),
-			_('NAT66 for ULA prefixes, direct wire-speed for GUA.'));
+			_('Translate ULA addresses; also translate GUA when WAN masquerading is enabled.'));
 		o.default = o.disabled;
 		o.rmempty = false;
 

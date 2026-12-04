@@ -58,9 +58,21 @@ pub(crate) fn special_v6_clause() -> &'static str {
     " udp sport != { 546, 547 } udp dport != { 546, 547 } ip6 daddr != ff00::/8 ip6 daddr != fe80::/10"
 }
 
+/// nft's text lexer preserves backslashes verbatim; only a trailing star has
+/// special meaning to ifname evaluation. Escape that star for an exact match.
+/// Configuration rejects quotes, which nft text cannot represent portably.
+fn nft_ifname(iface: &str) -> String {
+    if let Some(prefix) = iface.strip_suffix('*') {
+        format!("\"{prefix}\\*\"")
+    } else {
+        format!("\"{iface}\"")
+    }
+}
+
 pub(crate) fn generate_srcnat_rule_v4(iface: &str, bypass_mask: u32, bypass_val: u32) -> String {
+    let iface = nft_ifname(iface);
     format!(
-        "oifname \"{iface}\" meta nfproto ipv4 meta l4proto udp ip saddr @{}{}{} counter return comment \"flowcone\"",
+        "oifname {iface} meta nfproto ipv4 meta l4proto udp ip saddr @{}{}{} counter return comment \"flowcone\"",
         SET_V4,
         bypass_clause(bypass_mask, bypass_val),
         special_v4_clause()
@@ -68,8 +80,9 @@ pub(crate) fn generate_srcnat_rule_v4(iface: &str, bypass_mask: u32, bypass_val:
 }
 
 pub(crate) fn generate_srcnat_rule_v6(iface: &str, bypass_mask: u32, bypass_val: u32) -> String {
+    let iface = nft_ifname(iface);
     format!(
-        "oifname \"{iface}\" meta nfproto ipv6 meta l4proto udp ip6 saddr @{}{}{} counter return comment \"flowcone\"",
+        "oifname {iface} meta nfproto ipv6 meta l4proto udp ip6 saddr @{}{}{} counter return comment \"flowcone\"",
         SET_V6,
         bypass_clause(bypass_mask, bypass_val),
         special_v6_clause()
@@ -77,15 +90,17 @@ pub(crate) fn generate_srcnat_rule_v6(iface: &str, bypass_mask: u32, bypass_val:
 }
 
 pub(crate) fn generate_forward_rule_v4(iface: &str, mark: u32) -> String {
+    let iface = nft_ifname(iface);
     format!(
-        "iifname \"{iface}\" meta mark & {:#x} == {:#x} ct state new ip saddr @{} counter accept comment \"flowcone\"",
+        "iifname {iface} meta mark & {:#x} == {:#x} ct state new ip saddr @{} counter accept comment \"flowcone\"",
         mark, mark, SET_FWD4
     )
 }
 
 pub(crate) fn generate_forward_rule_v6(iface: &str, mark: u32) -> String {
+    let iface = nft_ifname(iface);
     format!(
-        "iifname \"{iface}\" meta mark & {:#x} == {:#x} ct state new ip6 saddr @{} counter accept comment \"flowcone\"",
+        "iifname {iface} meta mark & {:#x} == {:#x} ct state new ip6 saddr @{} counter accept comment \"flowcone\"",
         mark, mark, SET_FWD6
     )
 }
@@ -274,6 +289,19 @@ pub(crate) fn ensure_generic_sets(tables: &[GenericTable]) -> bool {
     true
 }
 
+// fw4 includes do not cover the separate NAT6 table.
+pub(crate) fn nat6_postrouting_chains(chains: &[NftBaseChain]) -> Vec<&NftBaseChain> {
+    chains
+        .iter()
+        .filter(|c| {
+            c.family == "ip6"
+                && c.table == "nat"
+                && c.hook == "postrouting"
+                && c.chain_type == "nat"
+        })
+        .collect()
+}
+
 fn strip_nfproto(rule: String, token: &str) -> String {
     rule.replacen(token, "", 1)
 }
@@ -384,6 +412,7 @@ pub(crate) fn generate_standalone_script(cfg: &FirewallConfig<'_>) -> String {
     if !enable_v4 && !enable_v6 {
         return String::new();
     }
+    let quoted_iface = nft_ifname(iface);
     let mut s = String::new();
     s.push_str("table inet flowcone {\n");
     s.push_str(&set_definitions());
@@ -410,7 +439,7 @@ pub(crate) fn generate_standalone_script(cfg: &FirewallConfig<'_>) -> String {
             generate_srcnat_rule_v4(iface, bypass_mask, bypass_val)
         ));
         s.push_str(&format!(
-            "        oifname \"{iface}\" meta nfproto ipv4{} ip saddr != {{ 0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16 }} ip daddr != {{ 224.0.0.0/4, 255.0.0.0/8 }} counter masquerade comment \"flowcone\"\n",
+            "        oifname {quoted_iface} meta nfproto ipv4{} ip saddr != {{ 0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16 }} ip daddr != {{ 224.0.0.0/4, 255.0.0.0/8 }} counter masquerade comment \"flowcone\"\n",
             bypass_clause(bypass_mask, bypass_val)
         ));
     }
@@ -420,7 +449,7 @@ pub(crate) fn generate_standalone_script(cfg: &FirewallConfig<'_>) -> String {
             generate_srcnat_rule_v6(iface, bypass_mask, bypass_val)
         ));
         s.push_str(&format!(
-            "        oifname \"{iface}\" meta nfproto ipv6{} ip6 saddr fc00::/7 counter masquerade comment \"flowcone\"\n",
+            "        oifname {quoted_iface} meta nfproto ipv6{} ip6 saddr fc00::/7 counter masquerade comment \"flowcone\"\n",
             bypass_clause(bypass_mask, bypass_val)
         ));
     }
@@ -488,6 +517,8 @@ pub(crate) fn refresh_table_liveness(
 pub(crate) fn refresh_generic_liveness(
     nl: &mut NetlinkLivenessClient,
     tables: &[GenericTable],
+    enable_v4: bool,
+    enable_v6: bool,
     is_v6_masq: bool,
     verbose: bool,
 ) -> bool {
@@ -497,7 +528,15 @@ pub(crate) fn refresh_generic_liveness(
     let mut all_ok = true;
     for t in tables {
         all_ok &= refresh_table_liveness(
-            nl, &t.family, &t.table, t.src_v4, t.fwd_v4, t.src_v6, t.fwd_v6, is_v6_masq, verbose,
+            nl,
+            &t.family,
+            &t.table,
+            t.src_v4 && enable_v4,
+            t.fwd_v4 && enable_v4,
+            t.src_v6 && enable_v6,
+            t.fwd_v6 && enable_v6,
+            is_v6_masq,
+            verbose,
         );
     }
     all_ok
@@ -563,9 +602,7 @@ pub(crate) fn refresh_standalone_liveness(
     is_v6_masq: bool,
     verbose: bool,
 ) -> bool {
-    if !nft_table_exists("inet", "flowcone") {
-        return false;
-    }
+    // The refresh ACK detects missing tables and sets without a separate query.
     refresh_table_liveness(
         nl, "inet", "flowcone", enable_v4, enable_v4, enable_v6, enable_v6, is_v6_masq, verbose,
     )
@@ -775,26 +812,37 @@ pub(crate) fn build_delete_script(rules: &[RuleToDelete]) -> String {
 /// Apply `deletes + body`; if stale handles abort the batch, re-query current
 /// handles once before retrying so existing rules are never duplicated.
 pub(crate) fn nft_apply_with_fallback(deletes: &str, body: &str, what: &str) -> bool {
-    match nft_apply(&format!("{deletes}{body}")) {
+    apply_with_fallback(deletes, body, what, nft_apply, nft_ruleset_text)
+}
+
+fn apply_with_fallback(
+    deletes: &str,
+    body: &str,
+    what: &str,
+    mut apply: impl FnMut(&str) -> Result<(), String>,
+    mut query: impl FnMut() -> Option<String>,
+) -> bool {
+    match apply(&format!("{deletes}{body}")) {
         Ok(()) => true,
         Err(e) => {
             if !deletes.is_empty() {
                 eprintln!(
-                    "flowcone: warning: {} transaction failed ({}), re-querying handles",
-                    what, e
+                    "flowcone: warning: {what} transaction failed ({e}), re-querying handles"
                 );
-                let fresh_deletes = nft_ruleset_text()
-                    .map(|text| build_delete_script(&find_all_flowcone_rules(&text)))
-                    .unwrap_or_default();
-                match nft_apply(&format!("{fresh_deletes}{body}")) {
+                let Some(text) = query() else {
+                    eprintln!("flowcone: error: {what} handle re-query failed; deferring recovery");
+                    return false;
+                };
+                let fresh_deletes = build_delete_script(&find_all_flowcone_rules(&text));
+                match apply(&format!("{fresh_deletes}{body}")) {
                     Ok(()) => return true,
                     Err(e2) => {
-                        eprintln!("flowcone: error: {} failed: {}", what, e2);
+                        eprintln!("flowcone: error: {what} failed: {e2}");
                         return false;
                     }
                 }
             }
-            eprintln!("flowcone: error: {} failed: {}", what, e);
+            eprintln!("flowcone: error: {what} failed: {e}");
             false
         }
     }
@@ -821,6 +869,69 @@ pub(crate) fn delete_all_injected_rules(verbose: bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_retry_query_failure_never_appends_over_live_rules() {
+        use std::cell::Cell;
+        let live_rules = Cell::new(1);
+        let calls = Cell::new(0);
+        let ok = super::apply_with_fallback(
+            "stale deletion\n",
+            "new rule\n",
+            "test",
+            |script| {
+                calls.set(calls.get() + 1);
+                if script.starts_with("stale") {
+                    // Kernel rejects the whole first batch, leaving its old rule.
+                    Err("stale handle".into())
+                } else {
+                    live_rules.set(live_rules.get() + 1);
+                    Ok(())
+                }
+            },
+            || None,
+        );
+        assert!(!ok);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(live_rules.get(), 1);
+    }
+
+    #[test]
+    fn test_retry_successful_empty_query_can_append() {
+        let mut calls = 0;
+        assert!(super::apply_with_fallback(
+            "stale\n",
+            "body\n",
+            "test",
+            |script| {
+                calls += 1;
+                if calls == 1 {
+                    Err("stale handle".into())
+                } else {
+                    assert_eq!(script, "body\n");
+                    Ok(())
+                }
+            },
+            || Some(String::new())
+        ));
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    #[ignore = "requires an isolated network namespace with CAP_NET_ADMIN"]
+    fn test_retry_query_failure_atomic_kernel_batch() {
+        super::nft_apply("add table inet flowcone_retry_test\nadd chain inet flowcone_retry_test postrouting\nadd rule inet flowcone_retry_test postrouting counter comment \"flowcone\"\n").unwrap();
+        assert!(!super::apply_with_fallback(
+            "delete rule inet flowcone_retry_test postrouting handle 4294967295\n",
+            "add rule inet flowcone_retry_test postrouting counter comment \"flowcone\"\n",
+            "test",
+            super::nft_apply,
+            || None,
+        ));
+        let rules = super::nft_output(&["list", "table", "inet", "flowcone_retry_test"]).unwrap();
+        assert_eq!(rules.matches("comment \"flowcone\"").count(), 1, "{rules}");
+        super::nft_apply("delete table inet flowcone_retry_test\n").unwrap();
+    }
+
     use super::*;
 
     #[test]
@@ -935,6 +1046,56 @@ table ip6 nat { # handle 11
             .expect("ip forward rule");
         assert!(!ip_fwd_rule.contains("ip6 saddr"));
         assert!(ip_fwd_rule.contains("ip saddr @flowcone_fwd4"));
+    }
+
+    #[test]
+    fn test_fw4_nat6_exemption_is_scoped_and_renewable() {
+        let chains = [
+            chain("inet", "fw4", "srcnat", "postrouting", "nat"),
+            chain("ip6", "nat", "prerouting", "prerouting", "nat"),
+            chain("ip6", "nat", "postrouting", "postrouting", "nat"),
+            chain("ip6", "other", "postrouting", "postrouting", "nat"),
+        ];
+        let src = nat6_postrouting_chains(&chains);
+        assert_eq!(src.len(), 1);
+        let tables = collect_generic_tables(&src, &[], false, true);
+        assert_eq!(tables.len(), 1);
+        let table = &tables[0];
+        assert_eq!((&*table.family, &*table.table), ("ip6", "nat"));
+        assert!(table.src_v6);
+        assert!(!table.src_v4 && !table.fwd_v4 && !table.fwd_v6);
+
+        let script = build_generic_insert_script(
+            "wan6-test",
+            &src,
+            &[],
+            false,
+            true,
+            0x800000,
+            0x8000,
+            0x8000,
+        );
+        assert_eq!(script.lines().count(), 1);
+        assert!(script.starts_with("insert rule ip6 nat postrouting oifname \"wan6-test\" "));
+        assert!(script.contains("meta l4proto udp ip6 saddr @flowcone_v6"));
+        assert!(script.contains("meta mark & 0x8000 != 0x8000"));
+        assert!(script.contains("counter return comment \"flowcone\""));
+        assert!(!script.contains("masquerade"));
+        assert!(!script.contains("meta nfproto"));
+
+        // The rule alone does not bypass NAT: the source set is renewed with
+        // finite-lived elements. Disabling IPv6 installs no exemption or renewal.
+        let live = build_liveness_script("ip6", "nat", false, false, true, false, true);
+        assert!(live.contains(&format!("2000::/3 timeout {}s", LIVENESS_TIMEOUT_SEC)));
+        assert!(live.contains(&format!("fc00::/7 timeout {}s", LIVENESS_TIMEOUT_SEC)));
+        assert!(live.contains("flush set ip6 nat flowcone_v6"));
+        let disabled = build_liveness_script("ip6", "nat", false, false, false, false, true);
+        assert!(!disabled.contains("add element"));
+        assert!(collect_generic_tables(&src, &[], false, false).is_empty());
+        assert!(
+            build_generic_insert_script("wan6-test", &src, &[], false, false, 0x800000, 0, 0,)
+                .is_empty()
+        );
     }
 
     #[test]

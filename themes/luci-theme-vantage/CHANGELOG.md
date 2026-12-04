@@ -7,7 +7,110 @@ packages are listed at
 <https://github.com/anothaDev/luci-theme-vantage/releases> and in the
 [signed repositories](https://anothadev.github.io/luci-theme-vantage/).
 
-## 1.2.3 - unreleased
+## 1.3.1 - unreleased
+
+- **Dashboard: name a port** (#196,
+  [@Avinava](https://github.com/Avinava)). A port can carry a name for
+  what it leads to, such as an access point that can't be paired or a
+  switch: the name shows in place of `lan3` in the network path, the
+  Ports tile and the wired filter, and the search finds its devices by
+  it. With the access point icon the port's box in the path looks like a
+  paired access point's.
+- **Dashboard: a port's details.** A port in the Ports tile now opens its
+  details: link, traffic, error counters, the devices heard on it, and
+  its name, set there in the form a device's name has. Before, a port
+  with devices jumped to the wired list; that is one control further, in
+  the details. A wired device's details lead to its port's by their Port
+  line. Naming a port needs the permission that naming devices needs,
+  `luci-app-vantage-names`, which now also covers
+  `luci.vantage set_port`: a checked name for a port in
+  `/etc/config/vantage`, at most 64.
+- **Tailscale add-on: the subnets other devices route** (#194,
+  [@bakaranadnan-a11y](https://github.com/bakaranadnan-a11y)). The tile
+  lists each subnet an online device of the tailnet serves, with that
+  device's name, under the devices. It lists what they serve, whether or
+  not this router accepts routes. The router's own subnet routes stay
+  where they were.
+- **Provider tiles: two lists.** A tile may carry two lists instead of
+  one ([TILES.md](docs/TILES.md)).
+- **System Log and Kernel Log on phones: Scroll to tail and Scroll to
+  head reach the log's ends again** (#195,
+  [@HyperdrivzZ](https://github.com/HyperdrivzZ)). The theme wraps the
+  log's long lines on a narrow screen, and the wrapped log scrolled
+  inside its box, so the two buttons stopped at the box's edge. The log
+  now grows to its text. A browser that cannot grow it (before Chrome
+  and Edge 123, Firefox 152 and Safari 26.2, which is every browser on
+  an iPhone below iOS 26.2) shows the log's lines unwrapped there, as
+  LuCI does, and the buttons work in it too.
+- **Dashboard: a client that moved between two of the router's Wi-Fi
+  networks** no longer shows one wrong traffic rate right after the move
+  (the difference between the two connections' counters).
+
+## 1.3.0 - 2026-12-01
+
+- **New optional package `luci-app-vantage-tailscale`: a Tailscale tile**
+  (#188, [@bakaranadnan-a11y](https://github.com/bakaranadnan-a11y);
+  #174, [@Vikk20](https://github.com/Vikk20)). A read-only tile with the
+  router's tailnet: its state, peers online, the number of health
+  warnings, DERP region, subnet routes, the exit node in use, and the
+  devices online with their IPv4 and IPv6 addresses. A small service
+  reads tailscaled's status while someone looks at the dashboard. It
+  runs as root, as OpenWrt's services do, sends tailscaled one request,
+  its status, and nothing else, and never passes on the login link or a
+  key. Devices of people the router is shared to are left out, as
+  `tailscale status` leaves them out. No page, no settings: Tailscale
+  itself is set up as before. Install it beside the dashboard; see the
+  install notes.
+- **Dashboard: a UPnP tile** (#185,
+  [@HyperdrivzZ](https://github.com/HyperdrivzZ)). Where LuCI's UPnP app
+  is installed, a tile lists the IPv4 port maps devices have opened
+  through UPnP IGD, PCP or NAT-PMP: the device under its dashboard name,
+  protocol and port, the client's description and the time left. It only
+  reads, from LuCI's own UPnP status, for a login that may open LuCI's
+  UPnP page; Vantage's permissions do not change. With the service off,
+  or on with no map, it says "No IPv4 port maps right now." Ports the
+  service opens for IPv6 addresses are in no list LuCI gives, so the
+  tile cannot show them, and says so.
+- **Dashboard: a network leads to its own port, and clients grouped by
+  network** (#178, [@Omoinemie](https://github.com/Omoinemie)). On a
+  router whose networks sit on adapters of their own (no bridge), the
+  network path leads from each network to its port and the devices on
+  it, where a separate Wired node stood beside the networks. In the
+  Clients list, sorting by the Network column groups the clients under a
+  heading per network, with the address this device has on it and how
+  many are on it; a paired access point's clients go to the network
+  their address is in. A router with one network, and every bridged
+  path, look as before.
+- **Dashboard: client rates every 2 s, as a choice** (#178). Appearance →
+  Client rates refreshes them every 2 s instead of every 5 s: this
+  router's Wi-Fi clients, devices that have a port to themselves, and,
+  with the traffic add-on, devices sharing a port, whose plugin then
+  reads connection tracking every 2 s where a read is quick enough (on a
+  slower router it reads as often as it can afford, and the details say
+  how often). The default stays 5 s; Low-power router turns the choice
+  off. Switch-chip ports and paired access points keep their own pace.
+- **Traffic add-on: no average over a pause.** The first reading after a
+  hidden tab or any pause showed each device's rate averaged over the
+  whole pause. It now starts over: the first reading is the baseline and
+  the next one gives the rate.
+- **Dashboard: Wi-Fi client traffic on Qualcomm vendor firmware** (#182,
+  [@milkman-wang](https://github.com/milkman-wang)). On QSDK-based
+  firmware (qcawificfg80211 radios) every Wi-Fi client showed 0 traffic:
+  the driver answers no station list with counters. The dashboard now
+  asks it for each station's counters, on those radios only. Where
+  Qualcomm's Wi-Fi DS carries an interface's frames past the host the
+  counters would be far too low, so such an interface stays at "not
+  counted". The dashboard's read permission (`luci-app-vantage`) grants
+  the one call for this, `luci.vantage stations`.
+- **Provider tiles: a list item.** A provider tile can show a short list
+  (`rows`: up to eight rows of one to three texts, with `total` for
+  "+n more"), next to its values and texts. See
+  [docs/TILES.md](docs/TILES.md).
+- **Theme: a layout saved for every browser may hold thirteen tiles**
+  (it was twelve), now that the dashboard has ten of its own beside
+  three providers'.
+
+## 1.2.3 - 2026-12-01
 
 - **Dashboard: the uplink's download on a router with an older switch
   and flow offloading** (#166,
@@ -25,6 +128,29 @@ packages are listed at
   switch gives them only with its counter polling on: some boards start
   that way, on others it is `option ar8xxx_mib_poll_interval '500'` in
   the switch's section of `/etc/config/network`.
+- **Theme: log and text boxes are fixed-width on every device** (#186,
+  [@VIKINGYFY](https://github.com/VIKINGYFY)). The theme asked the
+  system for a fixed-width font, and a system whose own "monospace" is
+  not fixed-width showed the system and kernel logs, the scheduled
+  tasks, Diagnostics and every other such box in its ordinary font. The
+  theme now carries one: JetBrains Mono (SIL Open Font License), 25 kB
+  in the package for Latin and Cyrillic, without its code ligatures, so
+  `->` in a log stays two characters. The router serves it, as it does
+  the stylesheet; nothing comes from another host. A box whose own
+  inline style asks for "monospace" (the output of Diagnostics) gets it
+  as well, and so do addresses and counters on the dashboard under this
+  theme.
+- **Theme: Safari 16.2 and 16.3.** One pattern in the theme's script used
+  a regular-expression feature (lookbehind) that Safari has only since
+  16.4, and a browser without it reads none of the file: no menu. The
+  install notes have named 16.2 as the oldest Safari all along. The
+  pattern is rewritten without it; I have no such Safari to try it on.
+- **Theme: buttons in a field's description are no longer cut in half**
+  (#184, [@Sia7ash](https://github.com/Sia7ash)). The theme folds a long
+  help text under a field to one line; an app that puts controls where the
+  help goes (Passwall2's "Check update" rows, before its 26.11.11) had
+  them folded too. A description that comes with a control or one of
+  LuCI's widgets in it now stays whole.
 - **Dashboard: wired devices on a router whose networks have no bridge**
   (#178, [@Omoinemie](https://github.com/Omoinemie)). The wired list came
   only from what the bridges had learned, so a router with `lan` set

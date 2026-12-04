@@ -4,8 +4,8 @@ msgstr "Content-Type: text/plain; charset=UTF-8\n"
 msgid "FlowCone"
 msgstr "FlowCone"
 
-msgid "RFC 4787 Full-Cone NAT based on eBPF and TCX."
-msgstr "基于 eBPF 和 TCX 的 RFC 4787 全锥型 NAT。"
+msgid "UDP Full-Cone NAT based on eBPF and TCX (RFC 4787 EIM/EIF; hairpin unsupported; out-of-order fragments not guaranteed)."
+msgstr "基于 eBPF 和 TCX 的 UDP 全锥型 NAT（RFC 4787 EIM/EIF；不支持回流，不保证乱序分片处理）。"
 
 msgid "Status"
 msgstr "状态"
@@ -46,8 +46,8 @@ msgstr "IPv4 全锥型 NAT"
 msgid "IPv6 Full-Cone"
 msgstr "IPv6 全锥型 NAT"
 
-msgid "NAT66 for ULA prefixes, direct wire-speed for GUA."
-msgstr "ULA 私网执行 NAT66，原生公网 GUA 端到端直通。"
+msgid "Translate ULA addresses; also translate GUA when WAN masquerading is enabled."
+msgstr "对 ULA 地址执行 NAT66；启用 WAN masquerade 时也转换 GUA 地址。"
 
 msgid "WAN Interface"
 msgstr "WAN 接口"

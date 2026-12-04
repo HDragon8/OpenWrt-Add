@@ -106,7 +106,7 @@ start_service() {
 	printf '%s\n' "$dev" > "$STATE_DEV_FILE"
 	printf '%s\n' "$dev|$enable_v4|$enable_v6|$min_port|$max_port|$timeout|$interval|$manage_nft|$bypass_mark|$mark" > "$STATE_ARGS_FILE"
 
-	# Update ip6 nat partial exemption before the daemon probes nftables rules.
+	# Restore full NAT6 until the daemon renews its UDP exemption.
 	sync_nat6_mode "$enable_v6"
 
 	procd_open_instance
@@ -155,8 +155,7 @@ reload_service() {
 }
 
 service_triggers() {
-	# UCI changes reach the daemon only through new command-line arguments,
-	# so a config change must restart it; firewall reloads only resync state.
+	# UCI options are command-line arguments and require a restart.
 	procd_add_config_trigger "config.change" "flowcone" /etc/init.d/flowcone restart
 	procd_add_reload_trigger "firewall"
 

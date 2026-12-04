@@ -14,14 +14,17 @@ assert(functionMatch, 'one-click update state functions are missing');
 let busy = false;
 let snapshot;
 let resumePoll;
+let checksStarted = 0;
 const runId = 'run.12345678';
 for (const method of [ 'update_checks_start', 'update_checks_status' ])
 	assert.match(overviewSource, new RegExp("method: '" + method + "',[^}]*nobatch: true,\\s+reject: true"));
 const elements = {
 	'localclash-current-versions': { textContent: '' },
+	'localclash-one-click-update-progress': { style: {} },
+	'localclash-update-task-status': { style: {}, textContent: '' },
 	'localclash-one-click-update-status': { textContent: '', isConnected: true },
 	'localclash-one-click-update-button': {
-		disabled: true,
+		disabled: true, style: {},
 		getAttribute: name => name === 'aria-busy' && busy ? 'true' : null
 	}
 };
@@ -39,7 +42,7 @@ const { updateOneClickUpdateButton, refreshOneClickUpdateCheck } = getUpdateStat
 	(template, ...args) => template.replace(/%s/g, () => args.shift()),
 	() => 'installed versions',
 	message => message,
-	() => Promise.resolve({ ok: true, run_id: runId }),
+	() => { checksStarted++; return Promise.resolve({ ok: true, run_id: runId }); },
 	id => {
 		assert.strictEqual(id, runId);
 		return Promise.resolve(snapshot);
@@ -50,8 +53,12 @@ const { updateOneClickUpdateButton, refreshOneClickUpdateCheck } = getUpdateStat
 async function test() {
 	const button = elements['localclash-one-click-update-button'];
 	const status = elements['localclash-one-click-update-status'];
+	await refreshOneClickUpdateCheck({}, true);
+	assert.strictEqual(checksStarted, 0, 'reopening during an update must not start another release check');
+	assert.strictEqual(status.textContent, '更新完成后检查版本。');
 	snapshot = { ok: true, run_id: runId, luci: null, core: { ok: true, update_available: true, latest_version: 'v0.126' } };
 	const check = refreshOneClickUpdateCheck({});
+	assert.strictEqual(checksStarted, 1);
 
 	updateOneClickUpdateButton({ running: false });
 	assert.strictEqual(button.disabled, false, 'a pending version check must leave one-click update available');
@@ -84,6 +91,23 @@ async function test() {
 	assert.strictEqual(button.disabled, true, 'a resumed task must disable one-click update');
 	updateOneClickUpdateButton({ running: false });
 	assert.strictEqual(button.disabled, false, 'a finished task must leave one-click update retryable');
+	const progress = elements['localclash-one-click-update-progress'];
+	const taskStatus = elements['localclash-update-task-status'];
+	const update = { task: 'one_click_update', running: true };
+	updateOneClickUpdateButton(update);
+	assert.strictEqual(button.style.display, 'none');
+	assert.strictEqual(progress.style.display, '');
+	assert.match(taskStatus.textContent, /准备更新材料/);
+	updateOneClickUpdateButton({ ...update, update_phase: 'pools' });
+	assert.match(taskStatus.textContent, /必要材料已经准备就绪.*线路池/);
+	updateOneClickUpdateButton({ task: update.task, done: true, result: { ok: false, message: '下载失败' } });
+	assert.strictEqual(button.style.display, '');
+	assert.strictEqual(progress.style.display, 'none');
+	assert.match(taskStatus.textContent, /更新失败.*下载失败/);
+	updateOneClickUpdateButton({ task: 'runtime_restart', running: true });
+	assert.strictEqual(progress.style.display, 'none');
+	assert.strictEqual(button.disabled, true);
+
 }
 
 test().then(function() {
