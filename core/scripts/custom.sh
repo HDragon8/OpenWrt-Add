@@ -100,6 +100,26 @@ sync_AdZero() {
 }
 
 # ------------------------------------------------------------------------------
+# rtp2httpd
+# ------------------------------------------------------------------------------
+sync_rtp2httpd() {
+    local target="legacy/rtp2httpd"
+    log_info "正在同步: $target (rtp2httpd插件)..."
+    local tmp_dir
+    tmp_dir="$(mktemp -d)"
+
+    if clone_repo "https://github.com/stackia/rtp2httpd" "$tmp_dir/rtp2httpd1"; then
+        mkdir -p "$tmp_dir/rtp2httpd"
+        cp -rf "$tmp_dir/rtp2httpd1/openwrt-support/" "$tmp_dir/rtp2httpd/"
+        deploy_dir "$tmp_dir/rtp2httpd" "$REPO_ROOT/$target"
+        rm -rf "$tmp_dir"
+        return 0
+    fi
+    rm -rf "$tmp_dir"
+    return 1
+}
+
+# ------------------------------------------------------------------------------
 # openwrt_pkgs
 # ------------------------------------------------------------------------------
 sync_openwrt_pkgs() {
@@ -531,6 +551,7 @@ run_all_custom_sync() {
     local -a handlers=(
         sync_passwall
         sync_AdZero
+        sync_rtp2httpd
         sync_openwrt_pkgs
         sync_openclash
         sync_autocore_arm
