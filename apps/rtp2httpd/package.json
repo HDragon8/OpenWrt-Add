@@ -1,0 +1,53 @@
+{
+  "name": "rtp2httpd",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "packageManager": "pnpm@12.4.2+sha512.08adc6613180275c7c9edada39dcf08c9c61ad4e7eaf330a4f3461f102b0f907423454d117f98e72d47fef0616070644d7bffc973a6a57f5090a6d7c368b07c9",
+  "scripts": {
+    "type-check": "pnpm run type-check:tsc && pnpm run type-check:basedpyright",
+    "type-check:tsc": "tsc --noEmit",
+    "type-check:basedpyright": "uv run --group dev basedpyright",
+    "lint": "pnpm run lint:biome && pnpm run lint:ruff && pnpm run lint:clang",
+    "lint:biome": "biome check",
+    "lint:ruff": "uv run --group dev ruff check && uv run --group dev ruff format --check",
+    "lint:clang": "find src \\( -name '*.c' -o -name '*.h' \\) ! -name 'embedded_web_data.h' | xargs uv run --group dev clang-format --dry-run --Werror",
+    "format": "pnpm run format:biome && pnpm run format:ruff && pnpm run format:clang",
+    "format:biome": "biome check --fix",
+    "format:ruff": "uv run --group dev ruff check --fix && uv run --group dev ruff format",
+    "format:clang": "find src \\( -name '*.c' -o -name '*.h' \\) ! -name 'embedded_web_data.h' | xargs uv run --group dev clang-format -i",
+    "web-ui:dev": "vite web-ui",
+    "web-ui:build": "vite build web-ui && node scripts/embed-dist.js web-ui/dist src/embedded_web_data.h",
+    "web-ui:build:debug": "vite build web-ui --mode=development && node scripts/embed-dist.js web-ui/dist src/embedded_web_data.h",
+    "web-ui:preview": "vite preview web-ui",
+    "web-ui:test": "vitest run --root web-ui",
+    "docs:dev": "vitepress dev docs",
+    "docs:build": "vitepress build docs",
+    "docs:preview": "vitepress preview docs",
+    "e2e": "./scripts/run-e2e.sh"
+  },
+  "dependencies": {
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "fast-xml-parser": "^5.11.1",
+    "lucide-react": "^1.47.0",
+    "react": "^19.3.0",
+    "react-dom": "^19.3.0"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.5.14",
+    "@tailwindcss/vite": "^4.3.3",
+    "@types/node": "^26.6.1",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.1.1",
+    "tailwindcss": "^4.3.3",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.0",
+    "vite-bundle-analyzer": "^1.3.9",
+    "vitepress": "2.0.0-alpha.20",
+    "vitepress-plugin-llms": "^1.14.0",
+    "vitest": "^5.0.1",
+    "wrangler": "^4.168.0"
+  }
+}

@@ -41,8 +41,8 @@
 .agh-core-update{cursor:pointer;color:var(--agh-warning);text-decoration:underline}
 
 /* ========== 过滤统计 ========== */
-/* 统计卡用浅草绿底，与其它白底卡片区分 */
-.agh-card.agh-card-stats{background:#f1f8e9;border-color:#dbe9c4}
+/* 统计卡用浅绿底，与其它白底卡片区分 */
+.agh-card.agh-card-stats{overflow:hidden;background:#f1f8e9;border-color:#dbe9c4}
 html.agh-dark .agh-card.agh-card-stats{background:#16211b;border-color:#2b3a2e}
 .agh-metrics{
 	display:grid;grid-template-columns:repeat(4,minmax(0,1fr));
@@ -54,9 +54,15 @@ html.agh-dark .agh-card.agh-card-stats{background:#16211b;border-color:#2b3a2e}
 .agh-metric{padding:5px 13px;border-right:2px solid var(--agh-primary);min-width:0;text-align:center}
 .agh-metric:last-child{border-right:0}
 .agh-metric-num{
-	font-size:20px;font-weight:700;line-height:1.2;
+	font-size:21px;font-weight:700;line-height:1.2;
 	color:var(--agh-strong);
 	font-variant-numeric:tabular-nums;
+	letter-spacing:-.01em;
+}
+html.agh-dark .agh-metric-num{color:var(--agh-strong)}
+.agh-metric-pct{
+	font-size:10.5px;font-weight:600;color:var(--agh-muted);
+	margin-left:3px;white-space:nowrap;
 }
 .agh-metric-label{margin-top:1px;font-size:10.5px;color:var(--agh-muted)}
 /* 过滤统计卡头部压缩，使卡片总高与右栏“服务控制”对齐 */
@@ -71,9 +77,11 @@ html.agh-dark .agh-card.agh-card-stats{background:#16211b;border-color:#2b3a2e}
 .agh-step:last-child{border-bottom:0}
 .agh-step-no{
 	width:20px;height:20px;flex:0 0 20px;
-	border:1px solid var(--agh-border-strong);border-radius:50%;
+	border:1px solid var(--agh-tab-active-border);border-radius:5px;
 	display:grid;place-items:center;
-	font-size:10.5px;color:var(--agh-muted);margin-top:1px;
+	font-family:var(--agh-mono);font-size:10.5px;
+	color:var(--agh-primary);background:var(--agh-primary-soft);
+	margin-top:1px;
 }
 .agh-step-body{flex:1;min-width:0}
 .agh-step-title{font-size:12.5px;font-weight:600;color:var(--agh-strong)}

@@ -19,19 +19,20 @@ const menuJs = read('luci-theme-vantage/htdocs/luci-static/resources/menu-vantag
 /* innermost rules (inside @media blocks too): { sel: [..], body, media } */
 function rules(css) {
 	const out = [];
+	/* each @media block, from its start to the brace that closes it: a
+	   count of braces up to a rule would take a block that opens after a
+	   closed @media (@supports, @keyframes) for that @media still open */
+	const blocks = [ ...css.matchAll(/@media([^{]*)\{/g) ].map(o => {
+		let to = o.index + o[0].length;
+		for (let depth = 1; depth && to < css.length; to++) depth += css[to] === '{' ? 1 : css[to] === '}' ? -1 : 0;
+		return { query: o[1].trim(), from: o.index, to };
+	});
 	const re = /([^{}]+)\{([^{}]*)\}/g;
 	let m;
 	while ((m = re.exec(css))) {
-		const before = css.slice(0, m.index);
-		const opens = [ ...before.matchAll(/@media([^{]*)\{/g) ];
-		/* the @media this rule sits in: the last one still open */
-		let media = '';
-		for (const o of opens) {
-			const tail = css.slice(o.index + o[0].length, m.index);
-			const depth = (tail.match(/\{/g) || []).length - (tail.match(/\}/g) || []).length;
-			if (depth >= 0) media = o[1].trim();
-		}
-		out.push({ sel: m[1].trim().split(/,(?![^(]*\))/).map(s => s.trim()), body: m[2], media });
+		/* the @media this rule sits in: the innermost one */
+		const inside = blocks.filter(b => b.from < m.index && m.index < b.to);
+		out.push({ sel: m[1].trim().split(/,(?![^(]*\))/).map(s => s.trim()), body: m[2], media: inside.length ? inside[inside.length - 1].query : '' });
 	}
 	return out;
 }
@@ -383,8 +384,15 @@ test('VM sweep: Status -> Firewall (nftables) chains are cards, cells beat the v
 });
 
 test('VM sweep: log viewers keep their size on touch and wrap on phones; the filter rows wrap', () => {
-	const touch = themeRules.find((r) => /pointer: coarse\), \(max-width: 720px\)/.test(r.media) && /font-size:\s*16px/.test(r.body));
+	const touch = themeRules.find((r) => /pointer: coarse\), \(max-width: 720px\)/.test(r.media) && /font-size:\s*max\(16px, var\(--fs-lg\)\)/.test(r.body));
 	assert.ok(touch.sel.includes('.vt-main textarea:not([readonly])') && !touch.sel.includes('.vt-main textarea'));
+	/* fields outside the page and its dialogs have the floor too: the login's, and the palette's at every width (#208) */
+	assert.ok(touch.sel.includes('.vt-login input'));
+	assert.match(bodyOf((s) => s === '.vt-pal-input'), /font:\s*400 max\(16px, var\(--fs-lg\)\)\/1 var\(--font\)/);
+	/* a text box's lines stay apart with larger text: 20 px as ever at the default sizes of 13 and 16 px */
+	const field = themeRules.find((r) => !r.media && r.sel.includes('.vt-main textarea') && r.sel.includes('.modal textarea') && /line-height:/.test(r.body));
+	assert.match(field.body, /line-height:\s*max\(20px, 1\.25em\)/);
+	assert.doesNotMatch(themeCss.replace(/font:[^;]*\/20px var\(--mono\)/, ''), /line-height:\s*\d+px|font:[^;{}]*\/\d+px/, 'no other line height in px around text of the scale');
 	/* LuCI puts wrap="off" and an inline white-space on them */
 	assert.match(phoneOf((s) => s === '.vt-main textarea[readonly]'), /white-space:\s*pre-wrap\s*!important/);
 	assert.match(bodyOf((s) => s === '#content_syslog > div:has(> :is(input, select))'), /flex-wrap:\s*wrap/);
@@ -413,12 +421,32 @@ test('a wrapped System or Kernel Log grows to its text, so Scroll to tail and he
 			for (const s of r.sel) assert.ok(!/textarea/.test(s) || s === '#content_syslog > textarea', 'another text box grows: ' + s);
 });
 
+test('a table in a scroller of its own: its header sticks at that scroller\'s top, not a top bar\'s height into it (#206)', () => {
+	/* the header cells stick by --stick-top, on the page the top bar's height */
+	const sticky = themeRules.filter((r) => /position:\s*sticky/.test(r.body) && r.sel.some((s) => /> \.th$|thead \.th$/.test(s)));
+	assert.ok(sticky.length);
+	for (const r of sticky) assert.match(r.body, /top:\s*var\(--stick-top\)/);
+	/* the mark menu-vantage.js sets takes that height away at every width, and does nothing else */
+	const own = themeRules.filter((r) => r.sel.some((s) => s.includes('vt-own-scroll')));
+	assert.equal(own.length, 1);
+	assert.deepEqual(own[0].sel, [ '.vt-own-scroll' ]);
+	assert.ok(!own[0].media, 'at every width');
+	assert.match(own[0].body, /^\s*--stick-top:\s*0px;\s*$/);
+	assert.match(menuJs, /t\.classList\.toggle\('vt-own-scroll', t\._vtOwn\);/);
+});
+
 test('VM sweep: phone cards: one inset, empty cells go, wide columns and zone forwards span the card, lone buttons stay buttons', () => {
 	assert.match(phoneOf((s) => s === ':is(.vt-main, .modal) .table .tr > .td:nth-child(n)'), /padding:\s*4px var\(--card-px\)/);
 	assert.match(phoneOf((s) => s === ':is(.vt-main, .modal) .table .tr > .td[data-title]:empty'), /display:\s*none/);
 	assert.match(phoneOf((s) => /\.td\[data-title\]:is\(\.col-7, \.col-8, \.col-9, \.col-10\)$/.test(s)), /flex-basis:\s*100%/);
 	/* (the rule splitter cuts this selector at its inner comma) */
 	assert.match(phoneOf((s) => s.startsWith('#connections .tr:not(.table-titles) > .td:is(:nth-child(3)')), /overflow-wrap:\s*anywhere/);
+	/* a card's cell there is as high as its label and value: not the table's row height, which larger text overran (#208) */
+	const conn = themeRules.filter((r) => r.sel.includes('#connections .tr > .td') && /(^|[\s;])height:/.test(r.body));
+	assert.deepEqual(conn.map((r) => [ /max-width: 720px/.test(r.media || ''), /(^|[\s;])height:\s*([^;]+)/.exec(r.body)[2] ]), [ [ false, '40px' ], [ true, 'auto' ] ], 'the table\'s row height, then the card\'s own, and none after it');
+	assert.match(conn[1].body, /padding-top:\s*4px;\s*padding-bottom:\s*4px/);
+	/* Channel Analysis: a label wider than the plot keeps its beginning (larger text makes one sooner) */
+	assert.ok(menuJs.includes('const dx = Math.max(Math.min(0, right - (b.x + b.width)), Math.min(0, 4 - b.x));'));
 	assert.match(phoneOf((s) => s === '#cbi-firewall-zone .tr > .td:has(.zone-forwards)'), /flex-basis:\s*100%/);
 	/* Software's Install… is a div.btn directly in the actions cell */
 	for (const r of themeRules)
@@ -601,4 +629,26 @@ test('a plain dialog is sized by max-width, so a page can widen it; LuCI\'s own 
 	/* showModal(null, ...) adds an empty title: no bar for it */
 	const empty = themeRules.find(r => r.sel.includes('#modal_overlay > .modal > h4:first-child:empty'));
 	assert.match(empty.body, /display:\s*none/);
+});
+
+test('top bar and phone bottom bar are solid on iPhones and iPads, where Safari 26 colours its own bars from them; frosted elsewhere (#199)', () => {
+	/* a translucent edge element gives Safari nothing to sample, and its bars
+	   kept the other theme's colour after a switch in the page */
+	const top = themeRules.find(r => r.sel.includes('.vt-topbar') && r.body.includes('sticky'));
+	const bottom = themeRules.find(r => r.sel.includes('.vt-rail') && /max-width: 720px/.test(r.media) && r.body.includes('bottom: 0'));
+	/* every other browser keeps the frosted bars */
+	assert.match(top.body, /background:\s*color-mix\(in srgb, var\(--bg\) \d+%, transparent\);/);
+	assert.match(bottom.body, /background:\s*color-mix\(in srgb, var\(--bg-rail\) \d+%, transparent\);/);
+	for (const r of [ top, bottom ]) assert.match(r.body, /[^-]backdrop-filter:[^;]*blur\([^;]*;\s*-webkit-backdrop-filter:[^;]*blur\(/, r.sel.join(', '));
+	/* only WebKit on iOS and iPadOS knows -webkit-touch-callout */
+	const ios = [ ...themeCss.matchAll(/@supports \(-webkit-touch-callout: none\) \{\s*([^{}]+?)\s*\{([^{}]*)\}\s*\}/g) ];
+	assert.equal([ ...themeCss.matchAll(/@supports \(-webkit-touch-callout/g) ].length, 2, 'the two bars, nothing else');
+	assert.deepEqual(ios.map(m => m[1]), [ top.sel.join(', '), bottom.sel.join(', ') ], 'each by its own rule\'s selectors, so the later one wins');
+	const solid = ios.map(m => themeRules.find(r => r.body === m[2] && r.sel.join(', ') === m[1]));
+	assert.match(solid[0].body, /^\s*background:\s*var\(--bg\);/);
+	assert.match(solid[1].body, /^\s*background:\s*var\(--bg-rail\);/);
+	/* a blur only shows through a translucent background */
+	for (const r of solid) assert.match(r.body, /[^-]backdrop-filter:\s*none;\s*-webkit-backdrop-filter:\s*none;/, r.sel.join(', '));
+	assert.deepEqual(solid.map(r => r.media), [ '', bottom.media ], 'the top bar at every width, the bottom bar where the rail is one');
+	assert.ok(themeRules.indexOf(solid[0]) > themeRules.indexOf(top) && themeRules.indexOf(solid[1]) > themeRules.indexOf(bottom), 'after the rule it replaces');
 });

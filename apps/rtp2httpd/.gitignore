@@ -1,0 +1,43 @@
+.vscode/
+.zed/
+
+# Local debug script
+/local-debug.sh
+
+# macOS
+.DS_Store
+
+# clangd
+.cache/
+compile_commands.json
+
+# Build directories (repo root only)
+/build/
+/build-*/
+
+# Toolchain directory (auto-downloaded)
+toolchain/
+
+node_modules/
+web-ui/dist/
+docs/.vitepress/dist/
+docs/.vitepress/cache/
+docs/.vitepress/.temp/
+
+# python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.mypy_cache/
+
+# Benchmark results
+tools/benchmark_results_*.txt
+tools/stress-test/results/
+
+# iKuai package outputs
+ikuai-support/.staging/
+ikuai-support/dist/
+
+# Cloudflare Wrangler
+.wrangler/

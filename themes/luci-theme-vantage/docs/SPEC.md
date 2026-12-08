@@ -217,13 +217,22 @@ everywhere: theme dir `vantage`, media URL `/luci-static/vantage`, uci
 - **Mobile** (≤ 720 px; the desktop side is written `width > 720px` so
   fractional widths fall on one side): the rail becomes a bottom bar
   (centred, scrolling from its first item when the categories do not
-  fit) with a bottom sheet for flyouts; forms stack; the page's action
+  fit) with a bottom sheet for flyouts; the top bar and this bottom bar
+  are frosted (translucent over a blur), and solid on iPhones and iPads
+  (`@supports (-webkit-touch-callout: none)`, which only WebKit on
+  Apple's touch systems knows, visionOS among them), because Safari 26 colours its own bars from the fixed
+  elements at the page's edges and a translucent one left them in the
+  other theme's colour after a switch; forms stack; the page's action
   bar keeps one row (labels wrap inside their buttons) and its Save &
   Apply menu opens upwards. Tables become cards using `td[data-title]`,
   in pages and in modals alike: header rows are hidden (not a named grid
   section's per-row name cell, which heads its card) and cells lose the
   fixed row height. Between 721 and 1180 px wide tables scroll inside
-  their card, never the page.
+  their card, never the page. A table's header row sticks under the top
+  bar while the page scrolls; in a box that scrolls on its own (an app's
+  list with a height, #206) it sticks at that box's top, which the
+  theme's script tells from the box's overflow when the table comes
+  and when the window is resized.
 - **Wide screens**: the content column is 1320 px wide, centred; on
   windows past about 1920 px it grows with them, keeping about 200 px
   clear on each side, up to 2400 px, so a 2K or 4K screen at 100 %
@@ -353,10 +362,28 @@ many an app's log) is set to the same font.
 The dashboard under another theme keeps the system's fixed-width font.
 
 One type scale for the theme and the dashboard: 10.5 / 12 / 13 / 14 /
-16 / 20 / 24 px (`--fs-*`, shared as `--v-fs-*`). Every font size comes
-from it, except the 16 px of fields on touch screens (iOS zooms into
-anything smaller); monospace text is set a few percent smaller than the
-text around it so it looks the same size.
+16 / 20 / 24 px at the browser's default text size of 16 px (`--fs-*`,
+shared as `--v-fs-*`). The theme sets it in rem, so text follows the
+browser's font size setting (since 1.3.3, #208; in px before, that
+setting changed nothing). Never in em: text under a parent of font size
+0 would be zero with it (the Wireless overview hides its separators
+so). The layout keeps its px: boxes, the page's breakpoints and control
+heights do not grow with the text, so with larger text a wide table
+scrolls inside its card sooner and a tight label is shortened sooner.
+What holds text gives way to it: a text box's line height is 20 px or
+1.25 em, whichever is more; two container rules are in em and move with
+the text (a path leaf drops its address column below 27em, a chart band
+its "no data" label below 5.72em of its own text, 60 px at the
+default); the Throughput chart's minute labels are measured once laid
+out, and one that runs into an end label or into the minute before it
+is hidden; a Channel Analysis label wider than the plot keeps its
+beginning. The dashboard
+under another theme keeps the sizes in px. Every font size comes from
+the scale; a field on a touch screen or a phone is 16 px at least (iOS
+zooms into anything smaller) and `--fs-lg` above that: the fields of
+pages and dialogs, the login's, the dashboard's, and the search
+palette's at every width; monospace text is set a few
+percent smaller than the text around it so it looks the same size.
 
 ## 4. App v1 (`luci-app-vantage`)
 
@@ -496,10 +523,16 @@ text around it so it looks the same size.
   shows for it. A host on a shared port has none and stays out (the row
   would name a port, not a device), and so do the gateway and whoever
   else is on a line's port, whose traffic is the line's. A paired access
-  point's clients are not ranked, its stations and its wired hosts
-  alike: they push none of this device's own out. Nor is the access
-  point itself, which is alone on its port once its stations are
-  listed as its own: that port's traffic is theirs.
+  point's clients rank with this device's own (since 1.3.2, #204; before,
+  they were left out so that they pushed none of this device's out, and
+  a satellite's busiest client was in the Clients list beside the tile
+  but not in it): its stations and its wired hosts alone on a port
+  there, by the rate it reports for them, each row saying "via" and its
+  name. Not the access point itself, as a wired host or as a station
+  here (by the MAC it was paired with or another address it calls its
+  own, such as the radio of a wireless link): with its clients ranked
+  as their own, what it moves is theirs. A device is one row, whichever
+  list has it twice.
   Every row reads the same way round: a port counts like a radio, so
   what this device sent is the device's download. A wired host's row
   opens its details. The tile exists without Wi-Fi too, which gives a
@@ -693,8 +726,10 @@ text around it so it looks the same size.
   what listens behind it, so no map is a warning or a health check.
   With the service on and no map, or off (the answer cannot tell the
   two apart: both list none), it says "No IPv4 port maps right now.";
-  when the maps cannot be read (no answer, or none of its rules can be
-  read) it says it cannot tell, never that there are none. LuCI's
+  when the maps cannot be read (no answer, none of its rules can be
+  read, or no rules and an error text in their place, as one build of
+  the plugin answers, #205) it says it cannot tell, never that there
+  are none. LuCI's
   plugin reads the IPv4 maps only (fw4's `upnp_prerouting` chain, or
   iptables' `MINIUPNPD`); what miniupnpd opens for a device's IPv6
   address (a pinhole, unless `ipv6_disable` is set) is in no reply the
@@ -728,7 +763,9 @@ text around it so it looks the same size.
   that page; an object that goes away later is asked for once a minute.
   A call that fails otherwise is asked again with the next slow poll;
   the last answer stands while it is under a minute old. The tile
-  exists from the first answer that can be read and then stays for the
+  exists from the first answer that can be read, or that is the
+  plugin's own error in place of the maps (#205: "can't tell" from the
+  start, not no tile), and then stays for the
   session; its layout is the WireGuard tile's: the same stored layouts,
   one that does not mention it gets it where the default has it (after
   the WireGuard tile, two columns wide on a wide screen), and one
@@ -1711,7 +1748,13 @@ dashboard package itself stays read-only.
   point reports is the host's in the Clients list (Live, its sort) and
   in its details, said to be counted by the access point on its port;
   one that shares that port there stays without traffic of its own, as
-  on a shared port of this device. Top talkers does not rank it. An
+  on a shared port of this device. Top talkers ranks it by that rate
+  (since 1.3.2), on a line's port too. A host that an access point's
+  stations and addresses leave alone on its port here (their access
+  point's own address on another VLAN of the wire) still has their
+  traffic in that port's counters: it is `mixed`, gets no rate from the
+  port, and says so as a shared port does; the rate its access point
+  counts for it stands. An
   access point plugged into another paired one is
   drawn under it: its branch further in (three steps at most), its wire
   from that one, the port in its tooltip. For that this device must
