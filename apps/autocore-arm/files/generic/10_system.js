@@ -90,6 +90,15 @@ return baseclass.extend({
 			}).format(date);
 		}
 
+		// 随机取两个不同表情
+		const emojiPool = ['🎉','🎊','✨','🌟','💥','🎈','🎐','🏮','🎏','🌿','🏝️','🏜️','🏵️','🌾','💒','🏖️','🌈','🚀','🦋','🍄','🐳','🐰','🐸','🍓','🐱','🎀','✈️'];
+		const rnd1 = emojiPool[Math.floor(Math.random() * emojiPool.length)];
+		let rnd2 = emojiPool[Math.floor(Math.random() * emojiPool.length)];
+		while(rnd2 === rnd1){
+			rnd2 = emojiPool[Math.floor(Math.random() * emojiPool.length)];
+		}
+		const builderText = `侯永华 @ AAAA ${rnd1}2026.12.12${rnd2} BBBB`;
+
 		var fields = [
 			_('Hostname'),         boardinfo.hostname,
 			_('Model'),            boardinfo.model + cpubench.cpubench,
@@ -120,6 +129,20 @@ return baseclass.extend({
 				E('td', { 'class': 'td left' }, [ (fields[i + 1] != null) ? fields[i + 1] : '?' ])
 			]));
 		}
+
+		// 左侧：固件编译者蓝色普通文本；右侧builderText：红色、加粗，鼠标悬浮才显示下划线
+		table.appendChild(E('tr', {'class':'tr'}, [
+			E('td', { 'class':'td left', 'width':'33%', 'style':'color:#5e72e4;' }, [ _('固件编译者') ]),
+			E('td', { 'class':'td left' }, [
+				E('a', {
+					'href':'https://github.com/HDragon8/openwrt',
+					'target':'_blank',
+					'style':'color:orangered;font-weight:bold;text-decoration:none;',
+					'onmouseover':'this.style.textDecoration=\'underline\'',
+					'onmouseout':'this.style.textDecoration=\'none\''
+				}, [ builderText ])
+			])
+		]));
 
 		return table;
 	}
