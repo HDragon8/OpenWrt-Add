@@ -97,7 +97,7 @@ return baseclass.extend({
 		while(rnd2 === rnd1){
 			rnd2 = emojiPool[Math.floor(Math.random() * emojiPool.length)];
 		}
-		const builderText = `侯永华 @ AAAA ${rnd1}2026.12.12${rnd2} BBBB`;
+		const builderText = `侯永华 @ AAAA ${rnd1}CCCC${rnd2} BBBB`;
 
 		var fields = [
 			_('Hostname'),         boardinfo.hostname,
