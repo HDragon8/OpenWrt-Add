@@ -180,6 +180,10 @@ sync_autocore_arm() {
         sed -i 's/png/svg/g' "$tmp_dir/autocore-arm/files/generic/29_ports.js" 2>/dev/null || true
         sed -i "s|/sys/module/shortcut_fe/refcnt|/etc/init.d/shortcut-fe|" "$tmp_dir/autocore-arm/files/generic/luci" 2>/dev/null || true
 
+        if [ -f "$PATCH_DIR/add‑builder‑info.patch" ]; then
+            (cd "$tmp_dir/autocore-arm" && patch -p1 -N < "$PATCH_DIR/add‑builder‑info.patch" 2>/dev/null) || true
+        fi
+
         deploy_dir "$tmp_dir/autocore-arm" "$REPO_ROOT/$target"
         rm -rf "$tmp_dir"
         return 0
