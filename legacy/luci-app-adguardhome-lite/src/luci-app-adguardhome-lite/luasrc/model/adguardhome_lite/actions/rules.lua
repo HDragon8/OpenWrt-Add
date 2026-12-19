@@ -10,15 +10,97 @@ local preset = require "luci.model.adguardhome_lite.preset"
 -- 预置规则清单（下载源、内存档位、订阅更新日志）集中在 preset.lua，
 -- 这里只保留动作分发与 AdGuard Home 接口调用。
 local PRESET_SOURCES = preset.SOURCES
-local PRESET_SOURCE_ORDER = preset.SOURCE_ORDER
 local PRESET_TIERS = preset.TIERS
 local PRESET_NAMES = preset.NAMES
 local preset_source = preset.source
 local preset_path = preset.path
+local preset_source_urls = preset.source_urls
+local preset_resolve_base = preset.resolve_base
+local preset_active_base = preset.active_base
+local preset_heal_base = preset.heal_base
+local preset_clear_cache = preset.clear_cache
+local rules_mode = preset.mode
 local mem_total_kb = preset.mem_total_kb
 local mem_tier = preset.mem_tier
 local mem_low = preset.mem_low
 local append_filter_log = preset.append_log
+
+-- tonumber 的返回类型是 number?，LuaLS 不允许直接参与算术，
+-- 统一在这里收窄成 integer，调用点不必再写 or 0
+local function to_int(value)
+    return math.floor(tonumber(value) or 0)
+end
+
+-- AGH 的 last_updated 是 RFC3339（多为 UTC），设备时区与浏览器可能不同，
+-- 统一换算成设备本地 epoch，再由设备当前时间算差值，前端不参与时区计算
+local function local_offset()
+    -- os.date 的返回类型是 string|osdate（传 "*t" 时为 table），先窄化再 match
+    local raw = os.date("%z")
+    if type(raw) ~= "string" then return 0 end
+    local sign, hh, mm = raw:match("^([+-])(%d%d)(%d%d)$")
+    if not sign then return 0 end
+    local sec = to_int(hh) * 3600 + to_int(mm) * 60
+    if sign == "-" then return -sec end
+    return sec
+end
+
+local function iso_epoch(value, off)
+    local s = tostring(value or "")
+    if s == "" then return nil end
+    -- 去掉纳秒小数，避免 "12.123456789Z" 把时区后缀一起吞掉
+    s = (s:gsub("%.%d+", ""))
+    local y, mo, d, h, mi, se, rest =
+        s:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)[T ](%d%d):(%d%d):(%d%d)(.*)$")
+    if not y then return nil end
+    -- os.time 的 osdate 字段类型是 string|integer，这里用 to_int 收窄
+    local epoch = os.time({
+        year = to_int(y), month = to_int(mo), day = to_int(d),
+        hour = to_int(h), min = to_int(mi), sec = to_int(se)
+    })
+    if not epoch then return nil end
+    if rest == "Z" then
+        return epoch + off
+    end
+    local sign, th, tm = rest:match("^([+-])(%d%d):(%d%d)$")
+    if sign then
+        local tz = to_int(th) * 3600 + to_int(tm) * 60
+        if sign == "-" then tz = -tz end
+        return epoch - tz + off
+    end
+    -- 无时区后缀：AGH 写的就是设备本地时间，os.time 已按本地解释
+    return epoch
+end
+
+-- 把已有的预置列表统一改到 base 前缀下（切换下载源与更新失败自愈共用）。
+-- 返回迁移成功的数量与失败列表。
+local function repoint_presets(agh_api, jsonc, base, st)
+    local migrated, failed = 0, {}
+    local function repoint(list, whitelist)
+        for _, f in ipairs(list or {}) do
+            local p = f.url and preset_path(f.url)
+            if p and (base .. p) ~= f.url then
+                -- set_url 会让 AdGuard Home 立刻重新下载该列表，大文件远超默认 8 秒
+                if agh_api("/control/filtering/set_url", "POST", jsonc.stringify({
+                    url = f.url,
+                    whitelist = whitelist,
+                    data = {
+                        name = f.name or p,
+                        url = base .. p,
+                        enabled = f.enabled ~= false,
+                        whitelist = whitelist
+                    }
+                }), 120) == "200" then
+                    migrated = migrated + 1
+                else
+                    failed[#failed + 1] = p
+                end
+            end
+        end
+    end
+    repoint(st.filters, false)
+    repoint(st.whitelist_filters, true)
+    return migrated, failed
+end
 
 function M.filters_get(ctx)
     local http, cfg, yaml_safe_search_enabled, yaml_section_scalar = ctx.http, ctx.cfg, ctx.yaml_safe_search_enabled, ctx.yaml_section_scalar
@@ -62,6 +144,15 @@ function M.filters_get(ctx)
         end
     end
 
+    -- 更新时长按设备时区算好，前端只负责展示，避免浏览器时区/时钟干扰
+    local now, off = os.time(), local_offset()
+    for _, f in ipairs(filters) do
+        local ts = iso_epoch(f.last_updated, off)
+        if ts then
+            f.updated_ago = now - ts
+        end
+    end
+
     http.write_json({
         ok = true,
         -- AGH 返回的字段名是 enabled，不是 filtering_enabled
@@ -76,6 +167,9 @@ function M.filters_get(ctx)
         -- 内存偏小时首次只写入精简档，面板据此提示用户
         mem_low = mem_low(mem_kb),
         preset_source = preset_source(cfg),
+        -- 自动选源时实际命中的地址，面板用它显示「当前走哪个源」
+        preset_source_active = preset_active_base(ctx.fs, ctx.RUN, cfg),
+        rules_mode = rules_mode(cfg),
         safesearch = safesearch,
         parental = parental,
         safebrowsing = safebrowsing
@@ -154,8 +248,20 @@ function M.filters_save(ctx)
     elseif act == "preset_source" then
         -- 切换预置规则下载源：保存选择，并把已有的内置列表改到新源
         local src = http.formvalue("source") or ""
+        if rules_mode(cfg) == "custom" then
+            json_error("当前为自定义规则模式，请先切回预置档位再切换下载源。", nil, "rule_action_failed")
+            return
+        end
         if not PRESET_SOURCES[src] then
             json_error("不支持的下载源。", nil, "invalid_rule_source")
+            return
+        end
+
+        -- 换源时重新探测，让「自动」立刻按当前网络选到可用地址，同时清掉旧缓存
+        preset_clear_cache(fs, RUN)
+        local base = preset_resolve_base(sys, fs, RUN, cfg, src)
+        if not base then
+            json_error("没有可用的下载源，请检查网络后重试。", nil, "rule_fetch_failed")
             return
         end
         uci:set(CONF, "main", "preset_source", src)
@@ -168,43 +274,72 @@ function M.filters_save(ctx)
             return
         end
 
-        local base = PRESET_SOURCES[src]
-        local migrated, failed = 0, {}
-        local function repoint(list, whitelist)
-            for _, f in ipairs(list or {}) do
-                local p = f.url and preset_path(f.url)
-                if p and (base .. p) ~= f.url then
-                    if agh_api("/control/filtering/set_url", "POST", jsonc.stringify({
-                        url = f.url,
-                        whitelist = whitelist,
-                        data = {
-                            name = f.name or p,
-                            url = base .. p,
-                            enabled = f.enabled ~= false,
-                            whitelist = whitelist
-                        }
-                    })) == "200" then
-                        migrated = migrated + 1
-                    else
-                        failed[#failed + 1] = p
-                    end
-                end
-            end
-        end
-        repoint(st.filters, false)
-        repoint(st.whitelist_filters, true)
+        local migrated, failed = repoint_presets(agh_api, jsonc, base, st)
 
         -- 切换源会立即重新下载列表，记入订阅更新日志
-        local labels = { jsdelivr = "jsDelivr", github = "GitHub 直连" }
+        local labels = { auto = "自动选择", jsdelivr = "jsDelivr", github = "GitHub 直连" }
+        local label = labels[src] or src
+        if src == "auto" then
+            label = string.format("%s（%s）", label, base:gsub("^https?://", ""))
+        end
         append_filter_log(fs, RUN, string.format("%s 切换下载源为 %s：迁移 %d 个列表%s",
-            os.date("%Y-%m-%d %H:%M:%S"), labels[src], migrated,
+            os.date("%Y-%m-%d %H:%M:%S"), label, migrated,
             #failed > 0 and ("，失败 " .. #failed .. " 个") or ""))
 
         http.write_json({ ok = true, source = src, migrated = migrated, failed = failed })
         return
+    elseif act == "custom_mode" or act == "preset_mode" then
+        -- 切换规则模式：custom 会删除全部预置档位列表（自建订阅保留），
+        -- preset 只写回标记，不自动补列表，由用户按档位按钮决定订阅哪些。
+        local target = act == "custom_mode" and "custom" or "preset"
+        local removed, failed = 0, 0
+
+        if target == "custom" then
+            local _, sresp = agh_api("/control/filtering/status", "GET")
+            local st = jsonc.parse(sresp)
+            if not st or type(st) ~= "table" then
+                json_error("读取规则列表失败，请确认 AdGuard Home 正在运行。", nil, "rule_fetch_failed")
+                return
+            end
+            local function drop(list, whitelist)
+                for _, f in ipairs(list or {}) do
+                    if f.url and preset_path(f.url) then
+                        if agh_api("/control/filtering/remove_url", "POST", jsonc.stringify({
+                            url = f.url,
+                            whitelist = whitelist
+                        })) == "200" then
+                            removed = removed + 1
+                        else
+                            failed = failed + 1
+                        end
+                    end
+                end
+            end
+            drop(st.filters, false)
+            drop(st.whitelist_filters, true)
+            if failed > 0 then
+                json_error(string.format("有 %d 个预置列表删除失败，请稍后重试。", failed), nil, "rule_action_failed")
+                return
+            end
+        end
+
+        uci:set(CONF, "main", "rules_mode", target)
+        uci:commit(CONF)
+        append_filter_log(fs, RUN, string.format("%s %s：移除 %d 个预置列表",
+            os.date("%Y-%m-%d %H:%M:%S"),
+            target == "custom" and "切换为自定义规则" or "切回预置档位", removed))
+
+        http.header("Cache-Control", "no-store")
+        http.prepare_content("application/json")
+        http.write_json({ ok = true, rules_mode = target, removed = removed })
+        return
     elseif act == "trim" then
         -- 切换预置规则档位：写入目标档位的内置列表，移除其它档位的
         local tier = http.formvalue("tier") or "512"
+        if rules_mode(cfg) == "custom" then
+            json_error("当前为自定义规则模式，请先切回预置档位。", nil, "rule_action_failed")
+            return
+        end
         if not PRESET_TIERS[tier] then
             json_error("不支持的档位。", nil, "rule_action_failed")
             return
@@ -234,29 +369,10 @@ function M.filters_save(ctx)
             end
         end
 
-        -- 优先用当前选定的下载源，失败后按顺序换其它源；反代只作用于 GitHub 直连地址
+        -- 优先用当前选定的下载源，失败后按顺序换其它源；
+        -- 候选地址由 preset.source_urls 给出（含同源备用镜像与反代）
         local function add_preset(name, path, whitelist)
-            local primary = preset_source(cfg)
-            local urls = { PRESET_SOURCES[primary] .. path }
-            for _, key in ipairs(PRESET_SOURCE_ORDER) do
-                if key ~= primary then
-                    urls[#urls + 1] = PRESET_SOURCES[key] .. path
-                end
-            end
-            local proxy = tostring(cfg("github_proxy", "gh-proxy.org") or "")
-                :gsub("^%s+", ""):gsub("%s+$", ""):gsub("^https?://", ""):gsub("/+$", "")
-            local proxies = {}
-            if proxy ~= "" then
-                proxies[#proxies + 1] = proxy
-            end
-            if proxy ~= "ghfast.top" then
-                proxies[#proxies + 1] = "ghfast.top"
-            end
-            for _, m in ipairs(proxies) do
-                urls[#urls + 1] = "https://" .. m .. "/" .. PRESET_SOURCES.github .. path
-            end
-
-            for _, url in ipairs(urls) do
+            for _, url in ipairs(preset_source_urls(sys, fs, RUN, cfg, path)) do
                 if agh_api("/control/filtering/add_url", "POST", jsonc.stringify({
                     name = name,
                     url = url,
@@ -349,27 +465,56 @@ function M.filters_save(ctx)
         return
     elseif act == "refresh" then
         -- 手动更新：让 AdGuard Home 立即重新下载已启用的订阅列表（黑名单、白名单各刷一次）
-        for _, whitelist in ipairs({ false, true }) do
-            -- 刷新会真实下载上游列表，默认 8 秒不够，单独放宽超时
-            local code, resp = agh_api("/control/filtering/refresh", "POST",
-                jsonc.stringify({ whitelist = whitelist }), 120)
-            if code ~= "200" then
-                local detail = tostring(resp or ""):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
-                if #detail > 120 then
-                    detail = detail:sub(1, 120) .. "..."
+        local function do_refresh()
+            for _, whitelist in ipairs({ false, true }) do
+                -- 刷新会真实下载上游列表，默认 8 秒不够，单独放宽超时
+                local code, resp = agh_api("/control/filtering/refresh", "POST",
+                    jsonc.stringify({ whitelist = whitelist }), 120)
+                if code ~= "200" then
+                    return code, resp
                 end
-                if detail == "" then
-                    if code == nil or code == "" or code == "000" then
-                        json_error("更新超时，请稍后重试。", nil, "rule_action_failed")
-                    else
-                        json_error("更新失败（HTTP " .. tostring(code) .. "），请稍后重试。", nil,
-                            "rule_action_failed")
-                    end
-                else
-                    json_error("更新失败：" .. detail, nil, "rule_action_failed")
-                end
-                return
             end
+            return "200"
+        end
+
+        local code, resp = do_refresh()
+
+        -- 更新失败时说明当前地址不可用（运营商 SNI 阻断、CDN 节点故障等），
+        -- 重新探测可用源并把预置列表改过去，再重试一次；自建订阅不受影响。
+        if code ~= "200" then
+            local base = preset_heal_base(sys, fs, RUN, cfg)
+            local migrated = 0
+            if base then
+                local _, sresp = agh_api("/control/filtering/status", "GET")
+                local st = jsonc.parse(sresp)
+                if st and type(st) == "table" then
+                    local m = repoint_presets(agh_api, jsonc, base, st)
+                    migrated = m
+                end
+            end
+            if migrated > 0 then
+                append_filter_log(fs, RUN, string.format("%s 更新失败，自动切换到 %s 并迁移 %d 个列表",
+                    os.date("%Y-%m-%d %H:%M:%S"), base:gsub("^https?://", ""), migrated))
+                code, resp = do_refresh()
+            end
+        end
+
+        if code ~= "200" then
+            local detail = tostring(resp or ""):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+            if #detail > 120 then
+                detail = detail:sub(1, 120) .. "..."
+            end
+            if detail == "" then
+                if code == nil or code == "" or code == "000" then
+                    json_error("更新超时，请稍后重试。", nil, "rule_action_failed")
+                else
+                    json_error("更新失败（HTTP " .. tostring(code) .. "），请稍后重试。", nil,
+                        "rule_action_failed")
+                end
+            else
+                json_error("更新失败：" .. detail, nil, "rule_action_failed")
+            end
+            return
         end
 
         -- refresh 接口的 updated 恒为 0，改用已启用的列表数作为提示数量

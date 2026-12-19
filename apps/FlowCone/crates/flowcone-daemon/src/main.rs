@@ -1255,28 +1255,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let wan_eligible = if config.manage_nft && applied.l2_known {
                         match resume.map(|r| r.wan_eligible) {
                             Some(eligible) => eligible,
-                            None => match firewall::hardware_offloads_wan(&config.iface) {
-                                Some(false) => {
+                            None => match firewall::prepare_hardware_offload_wan(&config.iface) {
+                                Ok(Some(false)) => {
                                     offload_warned = false;
                                     true
                                 }
-                                Some(true) => {
+                                Ok(Some(true)) => {
                                     if !offload_warned {
                                         eprintln!(
-                                            "flowcone: hardware offload on {}, suspending UDP translation; disable flow_offloading_hw to restore full-cone NAT",
+                                            "flowcone: unsupported hardware offload on {}, suspending UDP translation; adjust hardware offload rules or disable hardware offload",
                                             config.iface
                                         );
                                         offload_warned = true;
                                     }
                                     false
                                 }
-                                None => {
-                                    // Same policy as firewall::sync_rules: defer.
+                                Ok(None) => {
                                     eprintln!(
                                         "flowcone: cannot enumerate nft rules, deferring data-plane update"
                                     );
                                     retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
                                     break 'apply;
+                                }
+                                Err(e) => {
+                                    if !offload_warned {
+                                        eprintln!(
+                                            "flowcone: could not safely split hardware flowtable on {}; disabling UDP translation and retrying: {e}",
+                                            config.iface
+                                        );
+                                        offload_warned = true;
+                                    }
+                                    retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
+                                    false
                                 }
                             },
                         }
@@ -1550,6 +1560,237 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aya::maps::IterableMap;
+
+    fn take_session_maps(bpf: &mut Ebpf) -> Result<SessionMaps, Box<dyn std::error::Error>> {
+        macro_rules! take {
+            ($name:literal, $ty:ty) => {
+                <$ty>::try_from(bpf.take_map($name).ok_or($name)?)?
+            };
+        }
+        Ok(SessionMaps {
+            config_map: take!("CONFIG", Array<MapData, GlobalConfig>),
+            active_map: take!("ACTIVE_CONFIG", Array<MapData, u32>),
+            ob_map4: take!("OUTBOUND_BINDINGS_V4", HashMap<MapData, EndpointKey4, u64>),
+            port_arena4: take!("PORT_ARENA_V4", Array<MapData, PortArena4>),
+            frag_in4: take!("FRAG_IN_V4", HashMap<MapData, FragKey4, u64>),
+            frag_arena_in4: take!("FRAG_ARENA_IN_V4", Array<MapData, FragArena4>),
+            frag_bitmap_in4: take!("FRAG_BITMAP_IN_V4", Array<MapData, u64>),
+            frag_out4: take!("FRAG_OUT_V4", HashMap<MapData, FragKey4, u64>),
+            frag_arena_out4: take!("FRAG_ARENA_OUT_V4", Array<MapData, FragArena4>),
+            frag_bitmap_out4: take!("FRAG_BITMAP_OUT_V4", Array<MapData, u64>),
+            ob_map6: take!("OUTBOUND_BINDINGS_V6", HashMap<MapData, EndpointKey6, u64>),
+            port_arena6: take!("PORT_ARENA_V6", Array<MapData, PortArena6>),
+            frag_in6: take!("FRAG_IN_V6", HashMap<MapData, FragKey6, u64>),
+            frag_arena_in6: take!("FRAG_ARENA_IN_V6", Array<MapData, FragArena6>),
+            frag_bitmap_in6: take!("FRAG_BITMAP_IN_V6", Array<MapData, u64>),
+            frag_out6: take!("FRAG_OUT_V6", HashMap<MapData, FragKey6, u64>),
+            frag_arena_out6: take!("FRAG_ARENA_OUT_V6", Array<MapData, FragArena6>),
+            frag_bitmap_out6: take!("FRAG_BITMAP_OUT_V6", Array<MapData, u64>),
+            events4: take!("SESSION_EVENTS_V4", RingBuf<MapData>),
+            events6: take!("SESSION_EVENTS_V6", RingBuf<MapData>),
+            gc_flags: take!("GC_FLAGS", Array<MapData, u32>),
+            bitmap_even4: take!("BITMAP_EVEN_V4", Array<MapData, u64>),
+            bitmap_odd4: take!("BITMAP_ODD_V4", Array<MapData, u64>),
+            bitmap_even6: take!("BITMAP_EVEN_V6", Array<MapData, u64>),
+            bitmap_odd6: take!("BITMAP_ODD_V6", Array<MapData, u64>),
+            port_flags: take!("PORT_FLAGS", Array<MapData, u32>),
+        })
+    }
+
+    #[test]
+    #[ignore = "requires root and disposable netns"]
+    fn recovery_scan_cost_benchmark() -> Result<(), Box<dyn std::error::Error>> {
+        use flowcone_common::{
+            ARENA_ACTIVE, LEASE_ACTIVE, LEASE_PUBLISH_DONE, arena_header, pack_lease,
+        };
+        use std::time::Instant;
+        for occupied in [0u32, 64, flowcone_common::FRAG_MAP_ENTRIES] {
+            let mut bpf = load_ebpf_object(None, true, true, VerifierLogLevel::STATS)?;
+            let gc = gc::GcRunner::new(&mut bpf)?;
+            let mut maps = take_session_maps(&mut bpf)?;
+            for index in 0..occupied {
+                let header = arena_header(1, ARENA_ACTIVE, 0);
+                let lease = pack_lease(100, LEASE_ACTIVE | LEASE_PUBLISH_DONE);
+                // These fixtures contain only integer fields.
+                let mut a4: FragArena4 = unsafe { std::mem::zeroed() };
+                let mut a6: FragArena6 = unsafe { std::mem::zeroed() };
+                a4.header = header;
+                a4.lease = lease;
+                a6.header = header;
+                a6.lease = lease;
+                maps.frag_arena_in4.set(index, &a4, 0)?;
+                maps.frag_arena_out4.set(index, &a4, 0)?;
+                maps.frag_arena_in6.set(index, &a6, 0)?;
+                maps.frag_arena_out6.set(index, &a6, 0)?;
+            }
+            let mut manager =
+                SessionManager::new(maps, true, true, quiescence::BpfQuiescence::new()?, gc)?;
+            let mut samples = Vec::new();
+            for _ in 0..17 {
+                let start = Instant::now();
+                let selected = manager.recovery_scan_for_test(200, 120);
+                let ns = start.elapsed().as_nanos();
+                assert_eq!(selected, (occupied as usize * 4, None));
+                samples.push(ns);
+            }
+            assert_eq!(
+                manager.recovery_scan_for_test(100, 120),
+                (
+                    0,
+                    (occupied != 0).then_some(100 + flowcone_common::FRAG_TIMEOUT_SEC)
+                )
+            );
+            samples.remove(0);
+            samples.sort_unstable();
+            eprintln!(
+                "RECOVERY_SCAN occupied_per_map={occupied} records={} median_ns={} p90_ns={}",
+                occupied * 4,
+                samples[8],
+                samples[14]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires root and disposable netns"]
+    fn port_reconcile_cost_benchmark() -> Result<(), Box<dyn std::error::Error>> {
+        use flowcone_common::{ARENA_ACTIVE, arena_header};
+        use std::time::Instant;
+        for step in [0u32, 2, 1] {
+            let mut bpf = load_ebpf_object(None, true, true, VerifierLogLevel::STATS)?;
+            let gc = gc::GcRunner::new(&mut bpf)?;
+            let mut maps = take_session_maps(&mut bpf)?;
+            if step != 0 {
+                for port in (1024..=65535).step_by(step as usize) {
+                    let mut a4: PortArena4 = unsafe { std::mem::zeroed() };
+                    let mut a6: PortArena6 = unsafe { std::mem::zeroed() };
+                    a4.header = arena_header(1, ARENA_ACTIVE, 0);
+                    a6.header = a4.header;
+                    maps.port_arena4.set(port, &a4, 0)?;
+                    maps.port_arena6.set(port, &a6, 0)?;
+                }
+            }
+            let mut manager =
+                SessionManager::new(maps, true, true, quiescence::BpfQuiescence::new()?, gc)?;
+            manager.configure_port_pool(1024, 65535);
+            manager.init_port_pool(true, true);
+            let mut samples = Vec::new();
+            for _ in 0..33 {
+                let start = Instant::now();
+                manager.reconcile_for_test();
+                samples.push(start.elapsed().as_nanos());
+            }
+            samples.remove(0);
+            samples.sort_unstable();
+            eprintln!(
+                "PORT_RECONCILE occupied_step={step} median_ns={} p90_ns={}",
+                samples[16], samples[28]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires root and disposable netns"]
+    fn fragment_arena_mmap_supports_disabled_families() -> Result<(), Box<dyn std::error::Error>> {
+        for (v4, v6) in [(true, false), (false, true), (false, false)] {
+            let mut bpf = load_ebpf_object(None, v4, v6, VerifierLogLevel::STATS)?;
+            let gc = gc::GcRunner::new(&mut bpf)?;
+            let maps = take_session_maps(&mut bpf)?;
+            assert_eq!(
+                maps.frag_arena_in4.len(),
+                if v4 {
+                    flowcone_common::FRAG_MAP_ENTRIES
+                } else {
+                    1
+                }
+            );
+            assert_eq!(
+                maps.frag_arena_out6.len(),
+                if v6 {
+                    flowcone_common::FRAG_MAP_ENTRIES
+                } else {
+                    1
+                }
+            );
+            let mut manager =
+                SessionManager::new(maps, v4, v6, quiescence::BpfQuiescence::new()?, gc)?;
+            assert_eq!(manager.recovery_scan_for_test(100, 120), (0, None));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires root and disposable netns"]
+    fn reconcile_repairs_false_free_and_false_occupied_hints()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use flowcone_common::{
+            ARENA_ACTIVE, ARENA_FREE, ARENA_INITIALIZING, ARENA_RETIRED, arena_header,
+            port_to_bitmap_coords, reserved_state_next_added,
+        };
+        let mut bpf = load_ebpf_object_with_read_mode(
+            None,
+            true,
+            true,
+            VerifierLogLevel::STATS,
+            ARENA_READ_CAS,
+            2047,
+        )?;
+        let gc = gc::GcRunner::new(&mut bpf)?;
+        let mut maps = take_session_maps(&mut bpf)?;
+        for (port, phase, reserved) in [
+            (1002, ARENA_ACTIVE, 0),
+            (1003, ARENA_FREE, reserved_state_next_added(0)),
+            (1004, ARENA_INITIALIZING, 0),
+            (1005, ARENA_RETIRED, 0),
+        ] {
+            let mut a4: PortArena4 = unsafe { std::mem::zeroed() };
+            let mut a6: PortArena6 = unsafe { std::mem::zeroed() };
+            a4.header = arena_header(1, phase, reserved);
+            a6.header = a4.header;
+            maps.port_arena4.set(port, &a4, 0)?;
+            maps.port_arena6.set(port, &a6, 0)?;
+        }
+        let mut verify = Vec::new();
+        for array in [
+            &maps.bitmap_even4,
+            &maps.bitmap_odd4,
+            &maps.bitmap_even6,
+            &maps.bitmap_odd6,
+        ] {
+            let fd = array.map().fd().as_fd().try_clone_to_owned()?;
+            verify.push(Array::<_, u64>::try_from(aya::maps::Map::Array(
+                MapData::from_fd(fd)?,
+            ))?);
+        }
+        let mut manager =
+            SessionManager::new(maps, true, true, quiescence::BpfQuiescence::new()?, gc)?;
+        manager.configure_port_pool(1001, 1068);
+        manager.init_port_pool(true, true);
+        for wrong in [0, u64::MAX] {
+            for bitmap in &mut verify {
+                for word in 0..flowcone_common::PORT_BITMAP_SLOTS {
+                    bitmap.set(word, &wrong, 0)?;
+                }
+            }
+            manager.reconcile_for_test();
+            manager.reconcile_for_test();
+            for port in 1001..=1068 {
+                let (even, word, mask) = port_to_bitmap_coords(port);
+                for family in [0, 2] {
+                    let bitmap = &verify[family + usize::from(!even)];
+                    assert_eq!(
+                        bitmap.get(&word, 0)? & mask != 0,
+                        (1002..=1005).contains(&port),
+                        "port={port}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_resolve_effective_v6() {
@@ -1574,5 +1815,60 @@ mod tests {
         assert!(EBPF_BYTES.len() > 64);
         assert_eq!(&EBPF_BYTES[0..4], b"\x7fELF");
         assert_eq!((EBPF_BYTES.as_ptr() as usize) % 4, 0);
+    }
+
+    #[test]
+    #[ignore = "requires root, a disposable netns, and mmapable BPF arrays"]
+    fn gc_flush_uses_shared_batch_and_releases_exact_slots()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut bpf = load_ebpf_object_with_read_mode(
+            None,
+            true,
+            true,
+            VerifierLogLevel::STATS,
+            flowcone_common::ARENA_READ_CAS,
+            2047,
+        )?;
+        let gc = gc::GcRunner::new(&mut bpf)?;
+        let mut maps = take_session_maps(&mut bpf)?;
+        let cfg = GlobalConfig {
+            timeout_sec: 60,
+            ..Default::default()
+        };
+        maps.config_map.set(0, &cfg, 0)?;
+        maps.active_map.set(0, &0, 0)?;
+        for index in 100..174u32 {
+            maps.port_arena4.set(
+                index,
+                &PortArena4 {
+                    header: flowcone_common::arena_header(1, flowcone_common::ARENA_ACTIVE, 0),
+                    binding: flowcone_common::BindingValue4 {
+                        ip: u32::from_ne_bytes([10, 0, 0, 2]),
+                        port: (index as u16).to_be(),
+                        meta: 0,
+                        last_seen: 1,
+                        lease_state: flowcone_common::LEASE_LONG_LIVED
+                            | flowcone_common::LEASE_PUBLISH_DONE,
+                    },
+                    wan_ip: 0,
+                    config_identity: 0,
+                },
+                0,
+            )?;
+        }
+        let fd = maps.port_arena4.map().fd().as_fd().try_clone_to_owned()?;
+        let verify =
+            Array::<_, PortArena4>::try_from(aya::maps::Map::Array(MapData::from_fd(fd)?))?;
+        let mut manager =
+            SessionManager::new(maps, true, true, quiescence::BpfQuiescence::new()?, gc)?;
+        assert!(manager.apply_config(cfg, true, false, false, false));
+        for index in 100..174 {
+            let slot = verify.get(&index, 0)?;
+            assert_eq!(
+                flowcone_common::arena_phase(slot.header),
+                flowcone_common::ARENA_FREE
+            );
+        }
+        Ok(())
     }
 }

@@ -28,8 +28,11 @@ msgstr "基础设置"
 msgid "Filter Rules"
 msgstr "过滤规则"
 
+msgid "Filter Switches"
+msgstr "过滤开关"
+
 msgid "Advanced Settings"
-msgstr "高级配置"
+msgstr "高级设置"
 
 msgid "Logs"
 msgstr "运行日志"
@@ -107,7 +110,7 @@ msgid "Clean Up Now"
 msgstr "一键清理"
 
 msgid "Plugin Settings"
-msgstr "插件配置"
+msgstr "插件设置"
 
 msgid "DNS Resolution"
 msgstr "DNS 解析"
@@ -167,7 +170,7 @@ msgid "Prev"
 msgstr "上一页"
 
 msgid "Next"
-msgstr "下一页"
+msgstr "下一个"
 
 msgid "1. Get Started in 3 Steps"
 msgstr "一、三步开始使用"
@@ -203,7 +206,7 @@ msgid "Confirm"
 msgstr "请确认"
 
 msgid "OK"
-msgstr "确定"
+msgstr "确认"
 
 msgid "2GB and above"
 msgstr "2GB 及以上"
@@ -218,7 +221,7 @@ msgid "Blocked"
 msgstr "已拦截"
 
 msgid "Allowed"
-msgstr "已放行"
+msgstr "允许"
 
 msgid "Backup & Restore"
 msgstr "配置备份与恢复"
@@ -233,20 +236,23 @@ msgstr "导入配置"
 msgid "Update Rules"
 msgstr "更新规则"
 
-msgid "Theme"
-msgstr "界面主题"
+msgid "Switch to Custom Rules Mode"
+msgstr "使用自定义规则"
 
-msgid "Follow System"
-msgstr "跟随系统"
+msgid "Reading status..."
+msgstr "正在读取运行状态…"
 
-msgid "Follow LuCI Theme"
-msgstr "跟随 LuCI 主题"
+msgid "Runtime details"
+msgstr "运行详情"
 
-msgid "Dark"
-msgstr "暗色"
+msgid "DNS Mode"
+msgstr "接管方式"
 
-msgid "Light"
-msgstr "浅色"
+msgid "Edit"
+msgstr "修改"
 
-msgid "Theme is remembered in this browser only."
-msgstr "主题只记在当前浏览器，不影响其他设备。"
+msgid "Runtime & DNS"
+msgstr "运行与接管"
+
+msgid "Update & Install"
+msgstr "更新与安装"

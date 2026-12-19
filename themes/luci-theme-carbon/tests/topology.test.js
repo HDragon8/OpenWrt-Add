@@ -2685,3 +2685,275 @@ test('wired client counting respects FDB recency, swconfig, malformed MACs, and 
 	assert.deepEqual(routedModel.wired.macs, ['aa:bb:cc:dd:ee:30', 'aa:bb:cc:dd:ee:31']);
 	assert.equal(routedModel.totalDevices, 2);
 });
+
+test('topologyModel pairs policy-routed or defaultroute=0 PPPoE wan2 with wan2_6 instead of showing wan2_6 (#35)', () => {
+	const env = createEnv();
+	const { C, document } = env;
+	const M = C.topologyModel;
+	const panel = new C.TopologyPanel();
+	document.body.appendChild(panel.el);
+
+	const devs = {
+		eth0: { devtype: 'ethernet', up: true, carrier: true, speed: '1000F', 'link-supported': ['1000baseT-F'] },
+		eth1: { devtype: 'ethernet', up: true, carrier: true, speed: '1000F', 'link-supported': ['1000baseT-F'] },
+		'pppoe-wan': { devtype: 'ppp', up: true, carrier: true },
+		'pppoe-wan2': { devtype: 'ppp', up: true, carrier: true },
+		'br-lan': { type: 'bridge', up: true, 'bridge-members': ['lan1'] },
+		'br-wifi': { type: 'bridge', up: true, 'bridge-members': ['phy0-ap0'] },
+		lan1: { devtype: 'dsa', up: true, carrier: true, speed: '1000F' }
+	};
+	const baseIfs = [
+		{ interface: 'loopback', up: true, proto: 'static', device: 'lo', l3_device: 'lo', route: [] },
+		{ interface: 'lan', up: true, proto: 'static', device: 'br-lan', l3_device: 'br-lan', 'ipv4-address': [{ address: '192.168.6.1', mask: 24 }], route: [] },
+		{ interface: 'wifi', up: true, proto: 'static', device: 'br-wifi', l3_device: 'br-wifi', 'ipv4-address': [{ address: '192.168.7.1', mask: 24 }], route: [] },
+		{
+			interface: 'wan', up: true, proto: 'pppoe', device: 'eth0', l3_device: 'pppoe-wan', metric: 20,
+			'ipv4-address': [{ address: '123.21.0.10', mask: 32 }],
+			route: [{ target: '0.0.0.0', mask: 0, nexthop: '203.210.144.239', metric: 20 }]
+		},
+		{
+			interface: 'wan_6', up: true, proto: 'dhcpv6', device: 'pppoe-wan', l3_device: 'pppoe-wan',
+			'ipv6-address': [{ address: '2001:db8:a::1', mask: 64 }],
+			route: [{ target: '::', mask: 0, nexthop: 'fe80::1' }]
+		}
+	];
+	const wan2_6 = {
+		interface: 'wan2_6', up: true, proto: 'dhcpv6', device: 'pppoe-wan2', l3_device: 'pppoe-wan2',
+		'ipv6-address': [{ address: '2001:db8:b::1', mask: 64 }],
+		'dns-server': ['2001:4860:4860::8888'],
+		route: [{ target: '::', mask: 0, nexthop: 'fe80::2' }]
+	};
+	const devRates = new Map([
+		['eth0', { rx: 200000, tx: 50000 }],
+		['eth1', { rx: 120000, tx: 30000 }]
+	]);
+
+	// 1. wan2 has ip4table=2 (metric 0) while wan2_6 has ::/0 in main table
+	const pbrTableModel = plain(M.build({
+		board: { hostname: 'OpenWrt' }, info: { uptime: 600 }, devs, devRates,
+		routes: [{ family: 4, dev: 'pppoe-wan', metric: 20 }],
+		ifs: baseIfs.concat([
+			{
+				interface: 'wan2', up: true, proto: 'pppoe', device: 'eth1', l3_device: 'pppoe-wan2',
+				ip4table: 2, 'ipv4-address': [{ address: '123.20.10.20', mask: 32 }],
+				route: [{ target: '0.0.0.0', mask: 0, nexthop: '203.210.144.239', table: 2 }]
+			},
+			wan2_6
+		])
+	}));
+	assert.equal(pbrTableModel.uplinks.length, 2);
+	assert.equal(pbrTableModel.uplinks[0].iface, 'wan', 'main-table wan stays primary despite policy wan2 having lower metric');
+	assert.equal(pbrTableModel.uplinks[1].iface, 'wan2', 'wan2 is promoted over dynamic wan2_6');
+	assert.deepEqual(pbrTableModel.uplinks[1].ifaces, ['wan2', 'wan2_6']);
+	assert.equal(pbrTableModel.uplinks[1].proto, 'pppoe');
+	assert.equal(pbrTableModel.uplinks[1].dev, 'eth1');
+	assert.equal(pbrTableModel.uplinks[1].l3dev, 'pppoe-wan2');
+	assert.deepEqual(pbrTableModel.uplinks[1].ipv4, ['123.20.10.20/32']);
+	assert.deepEqual(pbrTableModel.uplinks[1].ipv6, ['2001:db8:b::1/64']);
+	assert.deepEqual(pbrTableModel.uplinks[1].dns, ['2001:4860:4860::8888']);
+	assert.equal(pbrTableModel.uplinks[1].gateway, '203.210.144.239');
+	assert.equal(pbrTableModel.uplinks[1].defaultRoute, true);
+	assert.deepEqual(pbrTableModel.uplinks[1].rate, { down: 120000, up: 30000 });
+	assert.deepEqual(pbrTableModel.networks.map((n) => n.name), ['lan', 'wifi'], 'neither wan2 nor wan2_6 leaks into networks');
+
+	panel.render(pbrTableModel);
+	assert.equal(panel.nodes.extra.length, 1);
+	assert.equal(panel.nodes.extra[0].kicker.textContent, 'WAN2');
+	assert.equal(panel.nodes.extra[0].title.textContent, '123.20.10.20');
+	assert.equal(panel.nodes.extra[0].el.classList.contains('is-off'), false);
+
+	// 2. wan2 has defaultroute=0 (route: []) while wan2_6 has ::/0 in main table
+	const noDefRouteModel = plain(M.build({
+		board: { hostname: 'OpenWrt' }, info: { uptime: 600 }, devs, devRates,
+		routes: [{ family: 4, dev: 'pppoe-wan', metric: 20 }],
+		ifs: baseIfs.concat([
+			{
+				interface: 'wan2', up: true, proto: 'pppoe', device: 'eth1', l3_device: 'pppoe-wan2',
+				'ipv4-address': [{ address: '123.20.10.20', mask: 32 }],
+				route: []
+			},
+			wan2_6
+		])
+	}));
+	assert.equal(noDefRouteModel.uplinks.length, 2);
+	assert.equal(noDefRouteModel.uplinks[1].iface, 'wan2', 'defaultroute=0 wan2 is still promoted over wan2_6');
+	assert.deepEqual(noDefRouteModel.uplinks[1].ifaces, ['wan2', 'wan2_6']);
+	assert.deepEqual(noDefRouteModel.uplinks[1].ipv4, ['123.20.10.20/32']);
+	assert.deepEqual(noDefRouteModel.uplinks[1].ipv6, ['2001:db8:b::1/64']);
+	assert.equal(noDefRouteModel.uplinks[1].gateway, 'fe80::2');
+	assert.equal(noDefRouteModel.uplinks[1].defaultRoute, true);
+	assert.deepEqual(noDefRouteModel.uplinks[1].rate, { down: 120000, up: 30000 });
+
+	panel.render(noDefRouteModel);
+	assert.equal(panel.nodes.extra[0].kicker.textContent, 'WAN2');
+	assert.equal(panel.nodes.extra[0].title.textContent, '123.20.10.20');
+	assert.equal(panel.nodes.extra[0].el.classList.contains('is-off'), false);
+
+	// 3. Policy-routed wan2 with IPv6 disabled (ip4table=2 only) and shared physical port eth0
+	const sharedPortRates = new Map([
+		['eth0', { rx: 300000, tx: 80000 }],
+		['pppoe-wan', { rx: 200000, tx: 50000 }],
+		['pppoe-wan2', { rx: 100000, tx: 30000 }]
+	]);
+	const v4OnlyPbrModel = plain(M.build({
+		board: { hostname: 'OpenWrt' }, info: { uptime: 600 }, devs, devRates: sharedPortRates,
+		routes: [{ family: 4, dev: 'pppoe-wan', metric: 20 }],
+		ifs: baseIfs.concat([
+			{
+				interface: 'wan2', up: true, proto: 'pppoe', device: 'eth0', l3_device: 'pppoe-wan2',
+				ip4table: 'wifi', 'ipv4-address': [{ address: '123.20.10.20', mask: 32 }],
+				route: [{ target: '0.0.0.0', mask: 0, nexthop: '203.210.144.239' }]
+			}
+		])
+	}));
+	assert.equal(v4OnlyPbrModel.uplinks.length, 2);
+	assert.equal(v4OnlyPbrModel.uplinks[0].iface, 'wan');
+	assert.equal(v4OnlyPbrModel.uplinks[0].statsDev, 'pppoe-wan');
+	assert.equal(v4OnlyPbrModel.uplinks[1].iface, 'wan2');
+	assert.equal(v4OnlyPbrModel.uplinks[1].statsDev, 'pppoe-wan2', 'shared physical port isolates PPPoE stats per session');
+	assert.equal(v4OnlyPbrModel.uplinks[1].defaultRoute, true);
+	assert.deepEqual(v4OnlyPbrModel.uplinks[1].rate, { down: 100000, up: 30000 });
+	assert.deepEqual(v4OnlyPbrModel.networks.map((n) => n.name), ['lan', 'wifi']);
+
+	panel.destroy();
+});
+
+test('topologyModel policy routing and IPv6 sibling pairing do not promote split-tunnel VPNs, modem UI aliases, or IPTV PPPoE', () => {
+	const C = loadAll();
+	const M = C.topologyModel;
+
+	// 1. Policy-routed WireGuard (ip4table=100) and unrouted IPTV PPPoE stay out of uplinks & ridingTunnel
+	const pbrVpnDevs = {
+		eth0: { devtype: 'ethernet', up: true, carrier: true, speed: '1000F' },
+		'pppoe-wan': { devtype: 'ppp', up: true, carrier: true },
+		'pppoe-IPTV': { devtype: 'ppp', up: true, carrier: true },
+		wg_pbr: { devtype: 'wireguard', up: true },
+		'br-lan': { type: 'bridge', up: true, 'bridge-members': ['lan1'] },
+		lan1: { devtype: 'dsa', up: true, carrier: true, speed: '1000F' }
+	};
+	const pbrVpnModel = plain(M.build({
+		board: { hostname: 'Router' }, info: { uptime: 300 },
+		devs: pbrVpnDevs,
+		ifs: [
+			{ interface: 'lan', up: true, proto: 'static', device: 'br-lan', l3_device: 'br-lan', 'ipv4-address': [{ address: '192.168.1.1', mask: 24 }], route: [] },
+			{ interface: 'wan', up: true, proto: 'pppoe', device: 'eth0', l3_device: 'pppoe-wan', metric: 20, 'ipv4-address': [{ address: '203.0.113.5', mask: 32 }], route: [{ target: '0.0.0.0', mask: 0, nexthop: '203.0.113.1', metric: 20 }] },
+			{ interface: 'IPTV', up: true, proto: 'pppoe', device: 'eth0', l3_device: 'pppoe-IPTV', 'ipv4-address': [{ address: '10.20.30.40', mask: 32 }], route: [] },
+			{ interface: 'wg_pbr', up: true, proto: 'wireguard', device: 'wg_pbr', l3_device: 'wg_pbr', ip4table: 100, route: [{ target: '0.0.0.0', mask: 0, table: 100 }] }
+		]
+	}));
+	assert.deepEqual(pbrVpnModel.uplinks.map((u) => u.iface), ['wan'], 'neither policy-table VPN nor unrouted IPTV PPPoE becomes an uplink');
+	assert.equal(pbrVpnModel.uplinks[0].tunnel, null, 'policy-table VPN does not masquerade as full-tunnel ridingTunnel');
+
+	// 2. Optical modem management aliases (including wan-named static alias) on eth1 must not hijack an IPv6-only wan6 on eth1
+	const v6OnlyDevs = {
+		eth1: { devtype: 'ethernet', up: true, carrier: true, speed: '1000F' },
+		'br-lan': { type: 'bridge', up: true, 'bridge-members': ['lan1'] },
+		lan1: { devtype: 'dsa', up: true, carrier: true, speed: '1000F' }
+	};
+	const v6OnlyModel = plain(M.build({
+		board: { hostname: 'V6Only' }, info: { uptime: 300 },
+		devs: v6OnlyDevs,
+		ifs: [
+			{ interface: 'lan', up: true, proto: 'static', device: 'br-lan', l3_device: 'br-lan', 'ipv4-address': [{ address: '192.168.1.1', mask: 24 }], route: [] },
+			{ interface: 'modem', up: true, proto: 'static', device: 'eth1', l3_device: 'eth1', 'ipv4-address': [{ address: '192.168.100.2', mask: 24 }], route: [] },
+			{ interface: 'wan_modem', up: true, proto: 'static', device: 'eth1', l3_device: 'eth1', 'ipv4-address': [{ address: '192.168.100.3', mask: 24 }], route: [] },
+			{ interface: 'wan6', up: true, proto: 'dhcpv6', device: 'eth1', l3_device: 'eth1', 'ipv6-address': [{ address: '2001:db8:1::10', mask: 64 }], route: [{ target: '::', mask: 0, nexthop: 'fe80::1' }] }
+		]
+	}));
+	assert.equal(v6OnlyModel.uplinks.length, 1);
+	assert.equal(v6OnlyModel.uplinks[0].iface, 'wan6', 'modem management static aliases do not hijack IPv6-only wan6');
+	assert.deepEqual(v6OnlyModel.uplinks[0].ipv4, []);
+});
+
+test('topologyModel isolates PPPoE stats on macvlan/VLAN children and ancestor-shared physical WAN ports (#35)', () => {
+	const env = createEnv();
+	const { C, document } = env;
+	const M = C.topologyModel;
+	const panel = new C.TopologyPanel();
+	document.body.appendChild(panel.el);
+
+	// 1. Dual PPPoE: wan on physical DSA port 'wan', wan2 on macvlan (parent: 'wan', ip4table: 200)
+	const devs = {
+		eth0: { devtype: 'ethernet', up: true, carrier: true, speed: '2500F', 'hw-tc-offload': true },
+		wan: { devtype: 'dsa', conduit: 'eth0', up: true, carrier: true, speed: '1000F', 'hw-tc-offload': true },
+		macvlan: { type: 'macvlan', parent: 'wan', devtype: 'ethernet', up: true, carrier: true, speed: '1000F', 'hw-tc-offload': false },
+		'pppoe-wan': { type: 'Network device', up: true, carrier: true },
+		'pppoe-wan2': { type: 'Network device', up: true, carrier: true },
+		'br-lan': { type: 'bridge', up: true, 'bridge-members': ['lan3'] },
+		'br-wifi': { type: 'bridge', up: true, 'bridge-members': ['ra0', 'rax0'] },
+		lan3: { devtype: 'dsa', conduit: 'eth0', up: true, carrier: true, speed: '1000F' }
+	};
+	const ifs = [
+		{ interface: 'lan', up: true, proto: 'static', device: 'br-lan', l3_device: 'br-lan', 'ipv4-address': [{ address: '192.168.6.1', mask: 24 }], route: [] },
+		{ interface: 'wifi', up: true, proto: 'static', device: 'br-wifi', l3_device: 'br-wifi', 'ipv4-address': [{ address: '192.168.7.1', mask: 24 }], route: [] },
+		{ interface: 'wan', up: true, proto: 'pppoe', device: 'wan', l3_device: 'pppoe-wan', metric: 20, 'ipv4-address': [{ address: '198.51.100.10', mask: 32 }], route: [{ target: '0.0.0.0', mask: 0, nexthop: '203.0.113.1' }] },
+		{ interface: 'wan_6', up: true, proto: 'dhcpv6', device: 'pppoe-wan', l3_device: 'pppoe-wan', 'ipv6-address': [{ address: '2001:db8:200:1::1', mask: 64 }], route: [{ target: '::', mask: 0, nexthop: 'fe80::99', metric: 512 }] },
+		{ interface: 'wan2', up: true, proto: 'pppoe', device: 'macvlan', l3_device: 'pppoe-wan2', ip4table: 200, metric: 19, 'ipv4-address': [{ address: '198.51.100.20', mask: 32 }], route: [{ target: '0.0.0.0', mask: 0, nexthop: '203.0.113.1' }] },
+		{ interface: 'wan2_6', up: true, proto: 'dhcpv6', device: 'pppoe-wan2', l3_device: 'pppoe-wan2', 'ipv6-address': [{ address: '2001:db8:200:2::1', mask: 64 }], route: [{ target: '::', mask: 0, nexthop: 'fe80::99', metric: 512 }] }
+	];
+	const devRates = new Map([
+		['wan', { rx: 447000, tx: 39400000 }],
+		['macvlan', { rx: 819, tx: 13200 }],
+		['pppoe-wan', { rx: 37000, tx: 500000 }],
+		['pppoe-wan2', { rx: 410000, tx: 33500000 }]
+	]);
+	const m = plain(M.build({ board: { hostname: 'NR3053' }, info: { uptime: 7980 }, ifs, devs, devRates }));
+	assert.equal(m.uplinks.length, 2);
+	assert.equal(m.uplinks[0].iface, 'wan');
+	assert.equal(m.uplinks[0].dev, 'wan', 'primary WAN preserves physical link metadata');
+	assert.equal(m.uplinks[0].speed.mbps, 1000);
+	assert.equal(m.uplinks[0].statsDev, 'pppoe-wan', 'ancestor-shared physical wan port switches statsDev to pppoe-wan');
+	assert.deepEqual(m.uplinks[0].rate, { down: 37000, up: 500000 }, 'primary WAN does not absorb wan2 upload traffic');
+	assert.equal(m.uplinks[1].iface, 'wan2');
+	assert.equal(m.uplinks[1].statsDev, 'pppoe-wan2', 'macvlan PPPoE uses pppoe-wan2 instead of offloaded-bypassed macvlan stats');
+	assert.deepEqual(m.uplinks[1].rate, { down: 410000, up: 33500000 }, 'wan2 rate matches pppoe-wan2 live traffic counter');
+
+	panel.render(m);
+	assert.equal(panel.nodes.linkMeta.textContent, 'wan · 1G FD');
+	assert.equal(panel.nodes.extra[0].kicker.textContent, 'WAN2');
+	assert.equal(panel.nodes.extra[0].title.textContent, '198.51.100.20');
+	assert.match(panel.nodes.extra[0].sub.textContent, /31\.9 MB\/s|32\.0 MB\/s/);
+
+	// 2. VLAN-named child (wan.35) without explicit parent field still isolates ancestor 'wan' and prefers pppoe-wan2
+	const vlanDevs = {
+		wan: { devtype: 'dsa', up: true, carrier: true, speed: '1000F' },
+		'wan.35': { devtype: 'vlan', up: true, carrier: true },
+		'pppoe-wan': { devtype: 'ppp', up: true, carrier: true },
+		'pppoe-wan2': { devtype: 'ppp', up: true, carrier: true }
+	};
+	const vlanIfs = [
+		{ interface: 'wan', up: true, proto: 'pppoe', device: 'wan', l3_device: 'pppoe-wan', metric: 10, route: [{ target: '0.0.0.0', mask: 0 }] },
+		{ interface: 'wan2', up: true, proto: 'pppoe', device: 'wan.35', l3_device: 'pppoe-wan2', metric: 20, route: [{ target: '0.0.0.0', mask: 0 }] }
+	];
+	const vlanModel = plain(M.build({ ifs: vlanIfs, devs: vlanDevs, devRates: new Map([['pppoe-wan', { rx: 100, tx: 200 }], ['pppoe-wan2', { rx: 300, tx: 400 }]]) }));
+	assert.equal(vlanModel.uplinks[0].statsDev, 'pppoe-wan');
+	assert.equal(vlanModel.uplinks[1].statsDev, 'pppoe-wan2');
+	assert.deepEqual(vlanModel.uplinks[1].rate, { down: 300, up: 400 });
+
+	// 3. Single-WAN PPPoE over macvlan uses pppoe-wan when present, and falls back to macvlan when pppoe-wan is absent from devRates
+	const singleMacvlanIfs = [
+		{ interface: 'wan', up: true, proto: 'pppoe', device: 'macvlan', l3_device: 'pppoe-wan', route: [{ target: '0.0.0.0', mask: 0 }] }
+	];
+	const fallbackModel = plain(M.build({ ifs: singleMacvlanIfs, devs, devRates: new Map([['macvlan', { rx: 5000, tx: 2000 }]]) }));
+	assert.equal(fallbackModel.uplinks[0].statsDev, 'pppoe-wan');
+	assert.deepEqual(fallbackModel.uplinks[0].rate, { down: 5000, up: 2000 }, 'falls back cleanly to u.dev when l3dev is absent from devRates');
+
+	// 4. Cyclic parent metadata in devs does not hang devAncestors()
+	const cyclicDevs = {
+		a: { type: 'macvlan', parent: 'b', up: true, carrier: true },
+		b: { type: 'macvlan', parent: 'a', up: true, carrier: true },
+		'pppoe-wan': { up: true, carrier: true },
+		'pppoe-wan2': { up: true, carrier: true }
+	};
+	const cyclicModel = plain(M.build({
+		devs: cyclicDevs,
+		ifs: [
+			{ interface: 'wan', up: true, proto: 'pppoe', device: 'a', l3_device: 'pppoe-wan', metric: 10, route: [{ target: '0.0.0.0', mask: 0 }] },
+			{ interface: 'wan2', up: true, proto: 'pppoe', device: 'b', l3_device: 'pppoe-wan2', metric: 20, route: [{ target: '0.0.0.0', mask: 0 }] }
+		]
+	}));
+	assert.equal(cyclicModel.uplinks[0].statsDev, 'pppoe-wan');
+	assert.equal(cyclicModel.uplinks[1].statsDev, 'pppoe-wan2');
+
+	panel.destroy();
+});

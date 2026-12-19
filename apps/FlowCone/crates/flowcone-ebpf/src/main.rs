@@ -29,7 +29,7 @@ use flowcone_common::{
 use engine::{
     fixup_csum_v4, fixup_csum_v6, fixup_l3_id_v4, fixup_l3_v4, get_or_create_mapping_v4,
     get_or_create_mapping_v6, ipv6_addr_diff, is_short_lived_port, lookup_inbound_v4,
-    lookup_inbound_v6, lookup_outbound_v4, lookup_outbound_v6, now_sec,
+    lookup_inbound_v6, lookup_outbound_v4, lookup_outbound_v6, now_sec, replace_ipv6_pseudo_csum,
 };
 use parsing::{
     FragExtHdr, Ipv4Hdr, Ipv6Hdr, Ipv6L4, L2Info, UdpHdr, bypass_special_udp4, bypass_special_udp6,
@@ -183,25 +183,29 @@ pub fn alloc_wan_frag_id() -> u32 {
 #[map]
 pub static FRAG_IN_V4: HashMap<FragKey4, u64> = HashMap::with_max_entries(FRAG_MAP_ENTRIES, 0);
 #[map]
-pub static FRAG_ARENA_IN_V4: Array<FragArena4> = Array::with_max_entries(FRAG_MAP_ENTRIES, 0);
+pub static FRAG_ARENA_IN_V4: Array<FragArena4> =
+    Array::with_max_entries(FRAG_MAP_ENTRIES, BPF_F_MMAPABLE);
 #[map]
 pub static FRAG_BITMAP_IN_V4: Array<u64> = Array::with_max_entries(FRAG_MAP_ENTRIES / 64, 0);
 #[map]
 pub static FRAG_IN_V6: HashMap<FragKey6, u64> = HashMap::with_max_entries(FRAG_MAP_ENTRIES, 0);
 #[map]
-pub static FRAG_ARENA_IN_V6: Array<FragArena6> = Array::with_max_entries(FRAG_MAP_ENTRIES, 0);
+pub static FRAG_ARENA_IN_V6: Array<FragArena6> =
+    Array::with_max_entries(FRAG_MAP_ENTRIES, BPF_F_MMAPABLE);
 #[map]
 pub static FRAG_BITMAP_IN_V6: Array<u64> = Array::with_max_entries(FRAG_MAP_ENTRIES / 64, 0);
 #[map]
 pub static FRAG_OUT_V4: HashMap<FragKey4, u64> = HashMap::with_max_entries(FRAG_MAP_ENTRIES, 0);
 #[map]
-pub static FRAG_ARENA_OUT_V4: Array<FragArena4> = Array::with_max_entries(FRAG_MAP_ENTRIES, 0);
+pub static FRAG_ARENA_OUT_V4: Array<FragArena4> =
+    Array::with_max_entries(FRAG_MAP_ENTRIES, BPF_F_MMAPABLE);
 #[map]
 pub static FRAG_BITMAP_OUT_V4: Array<u64> = Array::with_max_entries(FRAG_MAP_ENTRIES / 64, 0);
 #[map]
 pub static FRAG_OUT_V6: HashMap<FragKey6, u64> = HashMap::with_max_entries(FRAG_MAP_ENTRIES, 0);
 #[map]
-pub static FRAG_ARENA_OUT_V6: Array<FragArena6> = Array::with_max_entries(FRAG_MAP_ENTRIES, 0);
+pub static FRAG_ARENA_OUT_V6: Array<FragArena6> =
+    Array::with_max_entries(FRAG_MAP_ENTRIES, BPF_F_MMAPABLE);
 #[map]
 pub static FRAG_BITMAP_OUT_V6: Array<u64> = Array::with_max_entries(FRAG_MAP_ENTRIES / 64, 0);
 #[map]
@@ -220,7 +224,8 @@ pub static PORT_ARENA_V6: Array<PortArena6> =
 pub static SESSION_EVENTS_V4: RingBuf = RingBuf::with_byte_size(SESSION_EVENT_RINGBUF_BYTES, 0);
 
 #[map]
-pub static GC_BATCH: Array<flowcone_common::GcBatchPage> = Array::with_max_entries(1, 0);
+pub static GC_BATCH: Array<flowcone_common::GcBatchPage> =
+    Array::with_max_entries(1, BPF_F_MMAPABLE);
 
 #[map]
 pub static SESSION_EVENTS_V6: RingBuf = RingBuf::with_byte_size(SESSION_EVENT_RINGBUF_BYTES, 0);
@@ -492,8 +497,7 @@ fn ingress_v4(ctx: &TcContext, cfg: &GlobalConfig, ip_rel: usize) -> i32 {
         }
         return TC_ACT_UNSPEC;
     }
-    // Check fragmentation before tot_len < ihl + 8 so 1..=7-byte trailing
-    // fragments still tail-call.
+    // Tail fragments can be shorter than a UDP header; classify them first.
     if (frag_off & 0x3fff) != 0 {
         unsafe {
             FRAG_TARGET.tail_call(ctx, TARGET_INGRESS);
@@ -637,7 +641,9 @@ fn ingress_v6(ctx: &TcContext, cfg: &GlobalConfig, ip_rel: usize) -> i32 {
 }
 
 #[inline(always)]
-fn dispatch_tcx(
+// Keep the one-byte packet bound explicit for the verifier.
+#[allow(clippy::int_plus_one)]
+fn dispatch_tcx<const INGRESS: bool>(
     ctx: &TcContext,
     targets: &'static ProgramArray,
     scratch: &'static PerCpuArray<u32>,
@@ -645,6 +651,18 @@ fn dispatch_tcx(
     let Some((active, cfg, l2)) = prepare_packet_slot(ctx) else {
         return TC_ACT_UNSPEC;
     };
+    let protocol_offset = if l2.proto == ETH_P_IP {
+        l2.ip_rel + 9
+    } else if l2.proto == ETH_P_IPV6 {
+        l2.ip_rel + 6
+    } else {
+        return TC_ACT_UNSPEC;
+    };
+    let protocol = ctx.data() + protocol_offset;
+    // Only packets with a base-header TCP protocol return here.
+    if protocol + 1 <= ctx.data_end() && unsafe { *(protocol as *const u8) } == 6 {
+        return TC_ACT_UNSPEC;
+    }
     let target = if l2.proto == ETH_P_IP && cfg.enabled_v4 != 0 {
         TARGET_FAMILY_V4
     } else if l2.proto == ETH_P_IPV6 && cfg.enabled_v6 != 0 {
@@ -655,6 +673,13 @@ fn dispatch_tcx(
     if let Some(p) = scratch.get_ptr_mut(0) {
         unsafe {
             *p = (active << 16) | ((l2.ip_rel as u32) & 0x3f);
+            if target == TARGET_FAMILY_V4 {
+                return if INGRESS {
+                    ingress_v4(ctx, cfg, l2.ip_rel)
+                } else {
+                    egress_v4(ctx, cfg, l2.ip_rel)
+                };
+            }
             targets.tail_call(ctx, target);
         }
     }
@@ -856,8 +881,7 @@ fn egress_v4(ctx: &TcContext, cfg: &GlobalConfig, ip_rel: usize) -> i32 {
     if src_ip == cfg.wan_ip4 || !flowcone_common::is_private_ipv4(src_ip) {
         return TC_ACT_UNSPEC;
     }
-    // Check fragmentation before tot_len < ihl + 8 so 1..=7-byte trailing
-    // fragments never leak LAN IP.
+    // Tail fragments can be shorter than a UDP header; classify them first.
     if (frag_off & 0x3fff) != 0 {
         unsafe {
             FRAG_TARGET.tail_call(ctx, TARGET_EGRESS);
@@ -885,7 +909,7 @@ fn egress_v4(ctx: &TcContext, cfg: &GlobalConfig, ip_rel: usize) -> i32 {
     }
 
     let short_lived = is_short_lived_port(u16::from_be(udph.dst_port));
-    if let Some(mapped_port) = lookup_outbound_v4(cfg, src_ip, src_port, now_sec(), short_lived) {
+    if let Some(mapped_port) = lookup_outbound_v4(cfg, src_ip, src_port, now_sec, short_lived) {
         return rewrite_egress_v4(ctx, cfg, data, data_end, ip_rel, udp_rel, mapped_port);
     }
     tail_call_egress_alloc(ctx, ip_rel, udp_rel, TARGET_ALLOC_V4)
@@ -948,7 +972,7 @@ fn egress_v6(ctx: &TcContext, cfg: &GlobalConfig, ip_rel: usize) -> i32 {
     }
 
     let short_lived = is_short_lived_port(u16::from_be(udph.dst_port));
-    if let Some(mapped_port) = lookup_outbound_v6(cfg, src_addr, src_port, now_sec(), short_lived) {
+    if let Some(mapped_port) = lookup_outbound_v6(cfg, src_addr, src_port, now_sec, short_lived) {
         return rewrite_egress_v6(ctx, cfg, data, data_end, ip_rel, udp_rel, mapped_port);
     }
     tail_call_egress_alloc(ctx, ip_rel, udp_rel, TARGET_ALLOC_V6)
@@ -1409,7 +1433,7 @@ fn frag_v6_egress_first(
         return FRAG_FIRST_UNSPEC;
     }
     let short_lived = is_short_lived_port(u16::from_be(udph.dst_port));
-    if let Some(mapped) = lookup_outbound_v6(cfg, src_ip, src_port, now, short_lived) {
+    if let Some(mapped) = lookup_outbound_v6(cfg, src_ip, src_port, || now, short_lived) {
         return ((udp_rel as u64) << 32) | ((mapped as u64) << 16) | FRAG_FIRST_HIT;
     }
     ((udp_rel as u64) << 32) | FRAG_FIRST_ALLOC
@@ -1856,7 +1880,7 @@ pub fn flowcone_frag_v4_egress(ctx: TcContext) -> i32 {
         };
     }
     let short_lived = is_short_lived_port(u16::from_be(udph.dst_port));
-    if let Some(mapped) = lookup_outbound_v4(cfg, src_ip, src_port, now, short_lived) {
+    if let Some(mapped) = lookup_outbound_v4(cfg, src_ip, src_port, || now, short_lived) {
         return rewrite_frag_v4_egress_first(
             &ctx,
             cfg,
@@ -1958,7 +1982,7 @@ unsafe extern "C" fn quoted_udp_step(_: u32, raw: *mut core::ffi::c_void) -> i64
 #[inline(never)]
 fn lookup_icmp6_outbound(cfg: &GlobalConfig, key: &EndpointKey6, now: u32) -> Option<u16> {
     // ICMP feedback preserves the existing timeout class.
-    lookup_outbound_v6(cfg, key.ip, key.port, now, true)
+    lookup_outbound_v6(cfg, key.ip, key.port, || now, true)
 }
 
 #[inline(always)]
@@ -1977,7 +2001,8 @@ fn csum_replace_ipv4_words(mut c: u16, old_ip: u32, new_ip: u32) -> u16 {
     )
 }
 
-#[inline(always)]
+// Bound verifier state growth in the ICMPv6 parser.
+#[inline(never)]
 fn csum_replace_ipv6_words(c: u16, old_ip: &[u8; 16], new_ip: &[u8; 16]) -> u16 {
     // Fold the RFC 1624 sum once; its maximum is 17 * 65535.
     let mut sum = !c as u32;
@@ -2257,7 +2282,7 @@ pub fn flowcone_icmp_egress_target(ctx: TcContext) -> i32 {
         port: old_emb_dport,
         _pad: 0,
     };
-    let Some(mapped_port) = lookup_outbound_v4(cfg, ep_key.ip, ep_key.port, now_sec(), true) else {
+    let Some(mapped_port) = lookup_outbound_v4(cfg, ep_key.ip, ep_key.port, now_sec, true) else {
         return TC_ACT_UNSPEC;
     };
 
@@ -2307,23 +2332,23 @@ pub fn flowcone_icmp_egress_target(ctx: TcContext) -> i32 {
 /// Primary A/B TCX ingress dispatcher.
 #[classifier]
 pub fn flowcone_tcx_ingress_a(ctx: TcContext) -> i32 {
-    dispatch_tcx(&ctx, &INGRESS_TARGET, &INGRESS_L2_SCRATCH)
+    dispatch_tcx::<true>(&ctx, &INGRESS_TARGET, &INGRESS_L2_SCRATCH)
 }
 
 #[classifier]
 pub fn flowcone_tcx_ingress_b(ctx: TcContext) -> i32 {
-    dispatch_tcx(&ctx, &INGRESS_TARGET, &INGRESS_L2_SCRATCH)
+    dispatch_tcx::<true>(&ctx, &INGRESS_TARGET, &INGRESS_L2_SCRATCH)
 }
 
 /// Primary A/B TCX egress dispatcher.
 #[classifier]
 pub fn flowcone_tcx_egress_a(ctx: TcContext) -> i32 {
-    dispatch_tcx(&ctx, &EGRESS_TARGET, &EGRESS_L2_SCRATCH)
+    dispatch_tcx::<false>(&ctx, &EGRESS_TARGET, &EGRESS_L2_SCRATCH)
 }
 
 #[classifier]
 pub fn flowcone_tcx_egress_b(ctx: TcContext) -> i32 {
-    dispatch_tcx(&ctx, &EGRESS_TARGET, &EGRESS_L2_SCRATCH)
+    dispatch_tcx::<false>(&ctx, &EGRESS_TARGET, &EGRESS_L2_SCRATCH)
 }
 
 #[panic_handler]
@@ -2344,22 +2369,14 @@ struct Icmp6CsumUpdate<'a> {
     new_udp_csum: u16,
 }
 
-#[inline(always)]
+// Keep checksum helper branches outside the parser's verifier state tree.
+#[inline(never)]
 fn update_icmpv6_csums(ctx: &TcContext, u: &Icmp6CsumUpdate<'_>) -> bool {
     if u.outer_changed {
         let Some(outer_diff) = ipv6_addr_diff(u.old_outer_ip, u.new_outer_ip) else {
             return false;
         };
-        if ctx
-            .skb
-            .l4_csum_replace(
-                u.icmp_csum_off,
-                0,
-                outer_diff as u64,
-                BPF_F_PSEUDO_HDR | BPF_F_IPV6,
-            )
-            .is_err()
-        {
+        if !replace_ipv6_pseudo_csum(ctx, u.icmp_csum_off, outer_diff, 0) {
             return false;
         }
     }

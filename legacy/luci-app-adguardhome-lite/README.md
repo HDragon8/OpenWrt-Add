@@ -5,7 +5,7 @@ OpenWrt / ImmortalWrt / iStoreOS 的 AdGuard Home LuCI 管理中心：安装、D
 > 插件只负责「装内核、接 DNS、看状态」；更细的过滤与高级项仍由 AdGuard Home 面板管理。
 
 <div align=center>
-<img src="https://ozero.top/media/2026/12/6b17f537863415.90682401.png" width="1100" height="781">
+<img src="https://ozero.top/media/2026/12/6b2448bf40f191.15601041.png" width="1100" height="788">
 </div>
 
 ## 目录
@@ -65,7 +65,7 @@ OpenWrt / ImmortalWrt / iStoreOS 的 AdGuard Home LuCI 管理中心：安装、D
 - **路由器管理**：连接同一局域网内的 LuCI，管理服务、日志、过滤规则、设置、内核与插件更新；
 - **手机端过滤**：不连接路由器，使用手机 VPN 仅接管 DNS，内置 2GB 六类规则，支持应用分流、开机自启、通知栏 / 快捷磁贴暂停 30 秒与拦截日志。
 
-到 [Releases](../../releases) 下载 `AGHTools<版本>.apk`；首次开启手机端过滤需授权 VPN。详见 [android/README.md](android/README.md)。
+到 [Releases](../../releases) 下载 `AGHTools<版本>.apk`；首次开启手机端过滤需授权 VPN。
 
 ---
 
@@ -98,8 +98,8 @@ opkg install /tmp/luci-app-adguardhome-lite_*.ipk
 **25.12 / apk 系统**（`.ipk` 装不上，下载 `.apk` 安装）：
 
 ```sh
-# 先上传 luci-app-adguardhome-lite-1.3.13-r14.apk 到 /tmp
-apk add --allow-untrusted /tmp/luci-app-adguardhome-lite-1.3.13-r14.apk
+# 先上传 luci-app-adguardhome-lite-1.3.13-r20.apk 到 /tmp
+apk add --allow-untrusted /tmp/luci-app-adguardhome-lite-1.3.13-r20.apk
 ```
 
 > **注意**：LuCI「软件包管理器」上传安装执行的是不带 `--allow-untrusted` 的 `apk add`。未导入公钥时会报 `UNTRUSTED signature`；先按下方导入公钥后即可直接上传安装，也无需添加软件源。
@@ -236,7 +236,7 @@ npm run format                # prettier 格式化 CSS 分片
 **升版**
 
 ```sh
-python tools/bump_version.py 1.3.13-14   # 统一改 VERSION、install.sh、README、docs/*.md、官网
+python tools/bump_version.py 1.3.13-20   # 统一改 VERSION、install.sh、README、docs/*.md、官网
 python tools/build_docs.py               # 重新生成 docs/*.html 与 dist 发布文档
 ```
 
