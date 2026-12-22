@@ -593,7 +593,7 @@ var UNSAVED_KEY = 'vantage.view.unsaved';
 function readUnsaved() {
 	var v = null;
 	try { v = JSON.parse(window.localStorage.getItem(UNSAVED_KEY) || 'null'); } catch (e) { v = null; }
-	return Array.isArray(v) ? v.filter(function(k) { return /^(chart|path|layout_(wide|mid|narrow)(_wired)?)$/.test(k); }) : [];
+	return Array.isArray(v) ? v.filter(function(k) { return /^(chart|path|providers|layout_(wide|mid|narrow)(_wired)?)$/.test(k); }) : [];
 }
 
 function writeUnsaved(list) {
@@ -687,6 +687,28 @@ function writePathForm(v) {
 	} catch (e) {}
 }
 
+/* Which providers' tiles the page shows, picked under Customize (#308):
+   up to layout.EXTRA_MAX ids, 'dns modem', or '-' for none of them. null
+   before a pick: the first by id, as ever. Kept as the chart style is.
+   An id this login cannot ask stays in it (grid.js, pickProvider) */
+var PROVIDERS_KEY = 'vantage.providers.v1';
+var PROVIDERS_FORM = /^(-|[a-z]{1,7}( [a-z]{1,7}){0,2})$/;
+
+function readProviders() {
+	var saved = lookAttr('data-vt-look-providers'), v = null;
+	try { v = window.localStorage.getItem(PROVIDERS_KEY); } catch (e) { v = null; }
+	if (typeof v !== 'string' || !PROVIDERS_FORM.test(v)) v = null;
+	if (PROVIDERS_FORM.test(saved) && (v == null || (lookSaves() && readUnsaved().indexOf('providers') < 0))) v = saved;
+	if (v == null) return null;
+	return v === '-' ? [] : v.split(' ').filter(function(id, i, all) { return all.indexOf(id) === i; });
+}
+
+function encodeProviders(list) { return list.length ? list.join(' ') : '-'; }
+
+function writeProviders(list) {
+	try { window.localStorage.setItem(PROVIDERS_KEY, encodeProviders(list)); } catch (e) {}
+}
+
 /* The network path's backdrop the viewer picked (backdrop.STYLES). Under
    the Vantage theme its Appearance decides (saved for every browser on
    the router where the viewer may) and keeps the one in force in
@@ -704,6 +726,9 @@ function readBackdrop() {
 /* a gap in a series: no sample for longer than this. A Low-power router
    left idle asks every LOW_IDLE_POLL_MS: its samples are no gaps */
 function gapMs() { return lowPower() ? LOW_IDLE_POLL_MS * 1.75 : POLL_S * 3500; }
+
+/* On a stable network Low-power takes a sample on alternate ticks. */
+function sampleMs() { return POLL_S * (lowPower() ? 2000 : 1000); }
 
 function lowPower() {
 	var root = typeof document !== 'undefined' ? document.documentElement : null;
@@ -826,10 +851,14 @@ return baseclass.extend({
 	writeChartStyle: writeChartStyle,
 	readPathForm: readPathForm,
 	writePathForm: writePathForm,
+	readProviders: readProviders,
+	encodeProviders: encodeProviders,
+	writeProviders: writeProviders,
 	BACKDROP_KEY: BACKDROP_KEY,
 	readBackdrop: readBackdrop,
 	writeBackdrop: writeBackdrop,
 	gapMs: gapMs,
+	sampleMs: sampleMs,
 	lowPower: lowPower,
 	movesUnfocused: movesUnfocused,
 	speedUnits: speedUnits,

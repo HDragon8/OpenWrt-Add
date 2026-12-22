@@ -67,7 +67,7 @@ const MOTION_EVENT = 'vantage:tick';
    key, also what the dashboard reads under another theme) counts until
    the router has one. */
 /* this package's version, as its Makefile has it (tests/version.test.js) */
-const VERSION = '1.4.0';
+const VERSION = '1.4.1';
 /* Check for updates (Appearance): when asked, and never on its own unless
    the daily check below is on, the browser reads the project's 24.10
    package list on GitHub Pages (the same release as 25.12's), without
@@ -114,12 +114,13 @@ const LOOK_LOCK = 'vantage.look.save';    /* one tab saves at a time (lookWrite)
 const LOOK_LOCK_TICK = 50;                /* ms from writing the lock to reading it back, and between tries */
 const LOOK_LOCK_MS = 5000;                /* a lock this old was left behind; and the longest a save waits for one */
 const LOOK_SET_EVENT = 'vantage:backdrop-set';   /* the dashboard's own picker hands its pick over */
-/* The dashboard's Customize saves its chart style, network path form and
-   layouts with the Appearance, in one write when it is done: { values,
-   done(ok) }. The template reads them back with these same rules. */
+/* The dashboard's Customize saves its chart style, network path form,
+   provider tiles (#308) and layouts with the Appearance, in one write when
+   it is done: { values, done(ok) }. The template reads them back with these same rules. */
 const VIEW_SAVE_EVENT = 'vantage:view-save';
 const VIEW_CHARTS = [ 'overlay', 'log', 'mirror', 'mirror-split', 'lanes' ];
 const VIEW_PATHS = [ 'full', 'compact' ];
+const VIEW_PROVIDERS = /^(-|[a-z]{1,7}( [a-z]{1,7}){0,2})$/;
 const VIEW_LAYOUT = /^(default|[a-z]{1,8}:[0-3]:[1-4](:h)?( [a-z]{1,8}:[0-3]:[1-4](:h)?){0,12})$/;
 /* The palette finds more than pages where someone answers PALETTE_EVENT:
    the dashboard, while its page is open, with its clients, radios, Wi-Fi
@@ -377,6 +378,7 @@ function lookWrite(values) {
 function viewValue(name, value) {
 	if (name === 'chart') return VIEW_CHARTS.indexOf(value) >= 0;
 	if (name === 'path') return VIEW_PATHS.indexOf(value) >= 0;
+	if (name === 'providers') return typeof value === 'string' && VIEW_PROVIDERS.test(value);
 	return /^layout_(wide|mid|narrow)(_wired)?$/.test(name) && typeof value === 'string' && VIEW_LAYOUT.test(value);
 }
 
@@ -3038,11 +3040,15 @@ return baseclass.extend({
 		if (this.hasMenuPage('network', 'vantage_aps')) pkgs.push('luci-app-vantage-aps');
 		if (this.hasMenuPage('system', 'vantage_updater')) pkgs.push('luci-app-vantage-updater');
 		if (this.pkgManager() === 'opkg') return 'opkg update && opkg upgrade ' + pkgs.join(' ');
-		/* Only file installs need their hash replaced. Respect version constraints
-		   and stop if a menu entry outlived its package. */
-		return 'apk update && (for p in ' + pkgs.join(' ') +
-			'; do apk info -e "$p" >/dev/null || exit 1; if grep -q "^$p><" /etc/apk/world; ' +
-			'then apk add --upgrade -- "$p"; else apk upgrade -- "$p"; fi || exit 1; done)';
+		/* Check the entire list before apk add can remove a file install's
+		   hash pin. Keep the two passes on the same subshell arguments. */
+		return 'apk update && (set -- ' + pkgs.join(' ') +
+			'; for p; do apk info -e "$p" >/dev/null || exit 1; ' +
+			'policy=$(apk policy "$p") || exit 1; ' +
+			'printf "%s\\n" "$policy" | grep \'^    [^[:space:]]\' | grep -qv \'^    lib/apk/db/installed$\' || ' +
+			'{ echo "No Vantage repository source for $p. Check the Vantage feed and retry." >&2; exit 1; }; done; ' +
+			'for p; do if grep -q "^$p><" /etc/apk/world; then apk add --upgrade -- "$p"; ' +
+			'else apk upgrade -- "$p"; fi || exit 1; done)';
 	},
 
 	copyCommand(text, btn) {

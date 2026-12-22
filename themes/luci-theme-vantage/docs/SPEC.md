@@ -171,16 +171,21 @@ everywhere: theme dir `vantage`, media URL `/luci-static/vantage`, uci
   browser. This browser's last pick (`vantage.theme`, `vantage.login`,
   `vantage.backdrop.v1`, what the dashboard reads under another theme)
   counts until the router has one. The dashboard's chart style, network
-  path form and layouts go the same way, in options `chart`, `path` and
-  `layout_<class>[_wired]`: Done
+  path form, provider tiles and layouts go the same way, in options
+  `chart`, `path`, `providers` and `layout_<class>[_wired]`: Done
   under Customize saves what it changed and the router doesn't have yet
   (`vantage.view.unsaved`, kept across a failed save or a reload; until
-  then this browser's copy stands), by handing it to the theme (`vantage:view-save`), which writes it once. If
-  that fails Customize stays open with a note: Done tries again, and Esc
-  or the Customize button leaves without saving.
+  then this browser's copy stands), by handing it to the theme
+  (`vantage:view-save`), which writes it once. Tabs share that pending
+  list. Done checks each value against the browser's copy before sending
+  it and again before clearing it, so an older tab leaves a newer edit
+  pending. If a save fails, Customize stays open with a note. Done
+  tries again, and Esc or the Customize button leaves without saving.
   The template passes them on as `data-vt-look-chart`,
-  `data-vt-look-path` and `data-vt-look-layout`, logged in only and in
-  their form only (`path`: `full` or `compact`), and
+  `data-vt-look-path`, `data-vt-look-providers` and
+  `data-vt-look-layout`, logged in only and in their form only (`path`:
+  `full` or `compact`; `providers`: one to three ids of 1-7 letters
+  with a space between, or `-` for none), and
   `vantage.layout` validates them again. The router's come first for a
   login that may save; any other keeps this browser's, and sees the
   router's where it has none. Without the theme they stay in the browser.
@@ -1334,6 +1339,17 @@ percent smaller than the text around it so it looks the same size.
   the warnings it would give shown in amber as settings to check (they
   apply if traffic reaches them as configured), except for a rule whose
   set it cannot find.
+  A side router (#321) can also masquerade on its management LAN. If
+  all active interfaces except loopback share one device and the IPv4
+  default route goes through a private gateway on the local subnet,
+  masquerading on a LAN zone alone leaves internet exposure uncertain.
+  This applies to a zone or network named `lan`, with no independently
+  identified uplink, active WAN interface or uncovered uplink. IPv6
+  aliases on the same bridge count as the same device. Keep checking
+  the rules, show potential risks as settings to check, omit the
+  internet badge on that LAN, and point to the upstream firewall for
+  both address families. Changing Input can cut off LuCI and SSH, so
+  the overview warns about that risk before any policy change.
 - **Controls** (buttons, filter, chips, sort headers, icon buttons) take
   the theme's control height through `--v-ctl-h` (2.25rem, 36 px at
   the default; 44 px at least on touch) and the theme's control radius
@@ -1346,7 +1362,7 @@ percent smaller than the text around it so it looks the same size.
   intended, since the dashboard only gets about 600–700 px there and its
   two-column tiles clip below that (measured).
 - Polling via `poll.add` with sane intervals; pauses when the tab is hidden.
-  The full poll runs every 5 s; uplink traffic and CPU have a lane of
+  By default the full poll runs every 5 s. Uplink traffic and CPU have a lane of
   their own every 2 s (`/proc/stat` and the uplink device's counters,
   about 3 KB a reply), with their own previous samples. While that lane
   answers, the full poll leaves both to it; if it stops, the full poll
@@ -1380,6 +1396,11 @@ percent smaller than the text around it so it looks the same size.
   in the mt798x builds) it kills rpcd (#124), and no group grants it. The
   host hints (DHCP leases, ARP) every 30 s, and on each of the three
   polls after a station or wired host first appears.
+- **Counter resets.** Device, local station and WireGuard peer rates
+  start over when a counter drops, its source changes or a delta
+  exceeds the rate limit. A repeated sample keeps the previous rate.
+  Resetting one counter leaves the others alone. The 20 s hold for
+  swconfig WAN measurements still applies.
 - **Speed units**, under the theme's Appearance with the dashboard, bits
   by default: the dashboard reads its traffic (the live rates, the charts'
   axes, the client rows and the cards) in bytes instead — the same numbers
@@ -1438,17 +1459,25 @@ percent smaller than the text around it so it looks the same size.
   request every second. Under another theme nothing picks it: 5 s. Saved
   like the other picks; the login page has no use for it.
 - **Low-power router** (#101), under the theme's Appearance with the
-  dashboard, off by default: the live numbers as always (the 2 s lane and
-  the 5 s poll); Wi-Fi state, the radios' `iwinfo`, client capabilities,
-  temperatures and wired hosts once every 30 s, their last answers in
-  between. Nothing moves, and nothing stands still mid-move: no backdrop
+  dashboard, off by default. After the first pair of CPU samples, the
+  full poll takes over CPU and uplink traffic. It runs every 10 s on a
+  stable network, including switch counters. Chart freshness and hover
+  follow that interval. Halfway between polls the dashboard checks the
+  interfaces, device links (including carrier on every WAN) and kernel
+  routes. A change or a failed check completes a full poll on that tick,
+  reusing the successful reads. Counters, uptime and lease countdowns
+  do not trigger it. The dashboard samples again after 5 s to establish
+  a DSA port's first rate or recover from a missed switch reading.
+  A port that stays unavailable does not keep the faster polling active.
+  Wi-Fi state, the radios' `iwinfo`, client capabilities, temperatures and
+  wired hosts keep their 30 s interval. There is no backdrop
   (the dot grid stays; the pick is kept for when it is off), no flow dots
   (busy wires as the still dotted line of reduced motion), no particles on
   the login page, no pulse on the theme's refresh dot. Navigation branches,
   tab selections and panels switch immediately. After 5 minutes
-  without input (a page left open on a screen nobody touches) the full
-  poll runs every 30 s and the 2 s lane waits; the next input (pointer,
-  key, wheel, touch, the window's focus) is live at once. Saved like the
+  without input (a page left open on a screen nobody touches) only the
+  30 s poll runs. The next input (pointer, key, wheel, touch, the window's
+  focus) resumes active polling. Saved like the
   other picks; the login page reads it as it reads its background.
 - Motion stops while another window has the focus (the status circle's
   ring, the Live beat, the flow dots, the backdrop and the theme's refresh
@@ -1853,13 +1882,29 @@ the contract. For provider authors: [`docs/TILES.md`](TILES.md).
   `rpc_session_dump_acls`), and grants the call to every session
   (`unauthenticated` group), as for the group probes. The view takes the
   `ubus` entries named exactly `vantage.tile.<id>` with `status` granted
-  by name, the first three by id, and reads nothing else of the answer;
+  by name, in id order, and reads nothing else of the answer;
   a grant by pattern names no provider. Without a provider package, or
   for a login without its group, that is the only call: no provider is
   asked and the page is as before (the dump rides the first poll's
   batch: one call more, no request more). A read that fails is made
   again at the next slow poll, and a provider found then gets its tile;
   an answer, with providers or without, is not read again on that page.
+- **The pick** (#308). At most three of them are asked and shown: those
+  picked under Customize, or before a pick the first three by id.
+  Customize lists every provider of the discovery by a checkbox, with
+  the title of one that has answered, and disables the rest at three. The
+  pick (`providers`, beside `chart` and `path`; `vantage.providers.v1`
+  in the browser) is one for every screen class and leaves the layouts'
+  form alone. It only narrows the ids of the session's ACL
+  (`tilesPicked`). An id picked that this login cannot ask (its package
+  removed, or its group not granted) is neither asked nor replaced by
+  another: Customize lists it as not available, it keeps its place among
+  the three, and only clearing its box takes it out, so another change
+  by such a login cannot drop it. A read of the ACL that failed shows no
+  list. A provider cleared is no longer asked; one picked is asked at
+  once, and its tile comes with its answer. If the first call reports
+  a missing object or denies access, Customize marks the provider
+  unavailable for this page and keeps its checkbox selected.
 - **The call.** One helper, `tileCall(id)`, makes the object from the
   fixed prefix and the id, checks it again against
   `^vantage\.tile\.[a-z]{1,7}$`, and declares only `status`, without
@@ -1924,7 +1969,8 @@ the contract. For provider authors: [`docs/TILES.md`](TILES.md).
   and in `TILE_OBJ.test(obj)`); the helper's declares its own; `tileCall`
   called once, in `askTile`, with an id; the ACL dump declared once
   without parameters and called once, where it feeds `tileIds`;
-  `tileIds`' exact text, defined once, its ids handed as they are to
+  `tileIds`' exact text, defined once, its ids narrowed at most by the
+  pick (`tilesPicked`, its exact text too) and handed as they are to
   `askTile`, its one caller, whose head hands its id to the call
   unchanged; no other declare naming `vantage.tile`, no other `session`
   method; the call granted by no group of the dashboard or the add-on,

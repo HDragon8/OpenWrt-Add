@@ -1018,11 +1018,17 @@ test('Customize: the theme, the template and the dashboard keep the same chart s
 	assert.match(app, /lookAttr\('data-vt-look-path'\)/, 'and read there');
 	/* the theme writes a form it knows and nothing else under that name */
 	const pick = name => { const at = src.indexOf('function ' + name + '('); return src.slice(at, src.indexOf('\n}\n', at) + 2); };
-	const viewValue = new Function([ /^const VIEW_CHARTS = .*$/m, /^const VIEW_PATHS = .*$/m, /^const VIEW_LAYOUT = .*$/m ].map(re => re.exec(src)[0]).join('\n') +
+	const viewValue = new Function([ /^const VIEW_CHARTS = .*$/m, /^const VIEW_PATHS = .*$/m, /^const VIEW_PROVIDERS = .*$/m, /^const VIEW_LAYOUT = .*$/m ].map(re => re.exec(src)[0]).join('\n') +
 		'\n' + pick('viewValue') + '\nreturn viewValue;')();
 	for (const v of paths) assert.ok(viewValue('path', v), v);
 	for (const v of [ 'Compact', ' compact', 'cards', 'overlay', '', null, [ 'compact' ] ]) assert.ok(!viewValue('path', v), JSON.stringify(v));
 	assert.ok(!viewValue('chart', 'compact') && viewValue('chart', 'log'), 'each option its own values');
+	/* the provider tiles picked (#308): one form in the theme, the template and the dashboard */
+	const ids = /const VIEW_PROVIDERS = (\/.*\/);/.exec(src)[1];
+	assert.ok(header.includes(`match(v, ${ids})`) && app.includes(`var PROVIDERS_FORM = ${ids};`), 'the same form in all three');
+	assert.ok(header.includes('data-vt-look-providers="{{ look_providers }}"'));
+	for (const v of [ 'dns', 'dns modem', 'dns modem tailnet', '-' ]) assert.ok(viewValue('providers', v), v);
+	for (const v of [ '', 'dns ', ' dns', 'dns  modem', 'a b c d', 'DNS', 'abcdefgh', '- dns', 'dns;x', null, [ 'dns' ] ]) assert.ok(!viewValue('providers', v), JSON.stringify(v));
 	const form = /const VIEW_LAYOUT = (\/.*\/);/.exec(src)[1];
 	assert.ok(header.includes(`const form = ${form};`) && header.includes('match(v, form)'), 'the template reads what the theme writes');
 	const re = new Function('return ' + form)();
@@ -1622,7 +1628,11 @@ test('update notice: Software/Open updater link and copyable upgrade command', a
 	};
 
 	/* 25.12 with dashboard + package-manager: Software link + apk command */
-	const expectedApk = 'apk update && (for p in luci-theme-vantage luci-app-vantage; do apk info -e "$p" >/dev/null || exit 1; if grep -q "^$p><" /etc/apk/world; then apk add --upgrade -- "$p"; else apk upgrade -- "$p"; fi || exit 1; done)';
+	const expectedApk = 'apk update && (set -- luci-theme-vantage luci-app-vantage; ' +
+		'for p; do apk info -e "$p" >/dev/null || exit 1; policy=$(apk policy "$p") || exit 1; ' +
+		'printf "%s\\n" "$policy" | grep \'^    [^[:space:]]\' | grep -qv \'^    lib/apk/db/installed$\' || ' +
+		'{ echo "No Vantage repository source for $p. Check the Vantage feed and retry." >&2; exit 1; }; done; ' +
+		'for p; do if grep -q "^$p><" /etc/apk/world; then apk add --upgrade -- "$p"; else apk upgrade -- "$p"; fi || exit 1; done)';
 	let env = mkShell({ tree: mkTree([ [ 'dashboard' ], [ 'system', 'package-manager' ] ]), secure: true });
 	let out = env.E('span');
 	env.shell.tellNewer(out, NEWER);
@@ -1639,13 +1649,24 @@ test('update notice: Software/Open updater link and copyable upgrade command', a
 	await new Promise(r => setImmediate(r));
 	assert.deepEqual(env.copied, [ expectedApk ]);
 	/* Exercise the exact clipboard text without touching a package database. */
-	const tryCommand = fail => {
+	const tryCommand = (fail, missing = '') => {
 		const script = [
-			'apk() { echo "apk $*"; [ "$1" != "$fail" ]; }',
-			'grep() { [ "$3" = /etc/apk/world ] || exit 2; printf "%s\\n" luci-theme-vantage\\>\\<Q1abc= luci-app-vantage=1.3.8-r1 other\\>\\<Q1abc= | command grep "$1" "$2"; }',
+			'apk() {',
+			'  echo "apk $*"',
+			'  if [ "$1" = policy ]; then',
+			'    printf "%s\\n" "$2 policy:" "  1.3.9-r1:" "    lib/apk/db/installed"',
+			'    if [ "$missing" != all ] && [ "$missing" != "$2" ]; then',
+			'      printf "%s\\n" "  1.4.1-r1:" "    https://example.invalid/packages.adb"',
+			'    fi',
+			'  fi',
+			'  [ "$1" != "$fail" ] && [ "$1:$2:$3" != "$fail" ]',
+			'}',
+			'grep() { if [ "$3" = /etc/apk/world ]; then printf "%s\\n" luci-theme-vantage\\>\\<Q1abc= luci-app-vantage=1.3.8-r1 other\\>\\<Q1abc= | command grep "$1" "$2"; else command grep "$@"; fi; }',
 			env.copied[0]
 		].join('\n');
-		return require('node:child_process').spawnSync('/bin/sh', [ '-c', script ], { encoding: 'utf8', env: { PATH: '/bin:/usr/bin', fail } });
+		return require('node:child_process').spawnSync('/bin/sh', [ '-c', script ], {
+			encoding: 'utf8', env: { PATH: '/bin:/usr/bin', fail, missing }
+		});
 	};
 	const success = tryCommand('');
 	assert.equal(success.status, 0, success.stderr);
@@ -1654,6 +1675,19 @@ test('update notice: Software/Open updater link and copyable upgrade command', a
 		const result = tryCommand(fail);
 		assert.notEqual(result.status, 0, 'propagate failed ' + fail);
 		if (fail !== 'upgrade') assert.doesNotMatch(result.stdout, /apk upgrade/);
+	}
+	const missingRepo = tryCommand('', 'all');
+	assert.notEqual(missingRepo.status, 0, 'fail when the Vantage repository is not configured');
+	assert.doesNotMatch(missingRepo.stdout, /apk (?:add|upgrade) /);
+	assert.match(missingRepo.stderr, /Vantage repository/);
+	const partial = tryCommand('', 'luci-app-vantage');
+	assert.equal(partial.status, 1);
+	assert.match(partial.stderr, /Vantage repository.*luci-app-vantage/);
+	assert.doesNotMatch(partial.stdout, /apk (?:add|upgrade) /, 'check the dashboard before unpinning the theme');
+	for (const fail of [ 'info:-e:luci-app-vantage', 'policy:luci-app-vantage:' ]) {
+		const result = tryCommand(fail);
+		assert.equal(result.status, 1, 'stop on failed ' + fail);
+		assert.doesNotMatch(result.stdout, /apk (?:add|upgrade) /, 'failed preflight must preserve every pin');
 	}
 	assert.equal(copyBtn.textContent, 'Copied');
 	assert.equal(env.timers[0].ms, 2000);

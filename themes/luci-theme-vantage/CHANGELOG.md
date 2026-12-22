@@ -7,6 +7,33 @@ packages are listed at
 <https://github.com/anothaDev/luci-theme-vantage/releases> and in the
 [signed repositories](https://anothadev.github.io/luci-theme-vantage/).
 
+## Unreleased
+
+- **Low-power router.** On a stable network the dashboard now samples
+  CPU, traffic and switch counters every 10 seconds after startup.
+  It still checks links and routes every 5 seconds while you watch,
+  and refreshes the dashboard on a change. Standard mode is unchanged.
+- **Traffic rates.** A counter reset clears the old uplink, port,
+  Wi-Fi client or WireGuard rate until the next valid measurement.
+  Duplicate readings keep the previous rate. The switch chip's
+  20-second fallback window is unchanged.
+
+## 1.4.1 - 2026-12-20
+
+- **Pick the provider tiles** (#308). With tiles from more than three
+  packages, Customize now lists them all and lets you choose which three
+  show. Only those are polled. Until you choose, the first three by ID
+  show as before. A chosen one that is missing keeps its place.
+- **Firewall Overview** (#321). When a side router shares its only
+  active LAN with a private upstream gateway, masquerading alone no
+  longer marks that LAN as exposed to the internet. Check the upstream
+  firewall for IPv4 and IPv6. Input warnings now explain how changing
+  the policy can block access to LuCI and SSH.
+- **[Browser demo](https://anothadev.github.io/luci-theme-vantage/demo/)** (#327).
+  Try four simulated networks, open a client or inspect firewall rules
+  without installing anything. The website also lets you choose add-ons
+  and copy the install commands for your OpenWrt version.
+
 ## 1.4.0 - 2026-12-18
 
 - **Navigation.** Click a category to open or close it. Click the arrow

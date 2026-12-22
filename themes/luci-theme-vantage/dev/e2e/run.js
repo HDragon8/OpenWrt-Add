@@ -329,6 +329,50 @@ async function runSuite(driver, baseUrl) {
 		} finally { await page.close(); }
 	});
 
+	await run('PassWall: component updates align with form fields and stack on phones (#335)', async () => {
+		const page = await driver.newPage({ viewport: { width: 1440, height: 900 } });
+		try {
+			await page.goto(baseUrl + '/?scenario=router');
+			await waitReady(page);
+			await page.evaluate(() => {
+				/* PassWall loads its flex rule after the theme. */
+				document.head.appendChild(E('style', {}, [
+					'#app_version > .cbi-value { display:flex; flex-wrap:wrap; align-items:center }' +
+					'#app_version .app-update-actions { display:flex; flex-wrap:wrap; gap:.5rem }'
+				]));
+				const row = name => E('div', { 'class': 'cbi-value' }, [
+					E('label', { 'class': 'cbi-value-title' }, [ name + ' Version' ]),
+					E('div', { 'class': 'cbi-value-field' }, [
+						E('div', { 'class': 'app-update-actions' }, [
+							E('input', { type: 'button', 'class': 'btn cbi-button cbi-button-apply', value: 'Check update' })
+						])
+					])
+				]);
+				document.body.appendChild(E('div', { 'class': 'cbi-section', id: 'updates' }, [
+					row('Reference'),
+					E('div', { id: 'app_version' }, [ 'Passwall', 'Geoview', 'ChinaDNS-NG', 'Xray', 'Sing-Box', 'Hysteria' ].map(row))
+				]));
+			});
+			const measure = () => page.evaluate(() => Array.from(document.querySelectorAll('#updates .cbi-value'), row => {
+				const label = row.querySelector('label').getBoundingClientRect();
+				const button = row.querySelector('input').getBoundingClientRect();
+				return { left: button.left, stacked: button.top >= label.bottom, fits: button.right <= row.getBoundingClientRect().right + 1 };
+			}));
+			for (const width of [ 1440, 390 ]) {
+				await page.setViewport(width, 900);
+				await waitReady(page);
+				const rows = await measure();
+				assert.equal(rows.length, 7);
+				for (const row of rows) {
+					assert.equal(row.left, rows[0].left, 'use the same field column as a standard LuCI row');
+					assert.equal(row.stacked, width === 390);
+					assert.ok(row.fits);
+				}
+			}
+			assert.deepEqual(page.pageErrors, []);
+		} finally { await page.close(); }
+	});
+
 	/* forced colours drop box-shadow and keep one border colour: a field whose focus is a border and a ring
 	   needs an outline (Chromium emulates it; the other engines' emulation is not relied on) */
 	if (/^chromium/.test(driver.name)) await run('forced colours: a focused filter, form field and LuCI dropdown keep an outline', async () => {
@@ -842,6 +886,43 @@ async function runSuite(driver, baseUrl) {
 		await hideDetails('scenario=router&theme=bootstrap', 'Bootstrap');
 	});
 
+	for (const theme of [ 'vantage', 'bootstrap' ]) await run(`provider tiles (?scenario=providers&theme=${theme}): three of four picked under Customize on a phone, kept across a reload (#308)`, async () => {
+		const page = await driver.newPage({ viewport: { width: 390, height: 844 } });
+		const open = async () => { await page.goto(baseUrl + '/?scenario=providers&theme=' + theme); await waitReady(page); };
+		const shown = () => page.evaluate(() => Array.from(document.querySelectorAll('.vt-ext-tile:not(.vt-cell-off) .vt-ext-src')).map(e => e.textContent).sort());
+		try {
+			await open();
+			assert.deepEqual(await shown(), [ 'dns', 'modem', 'sqm' ], 'the first three by id');
+			const r = await page.evaluate(async () => {
+				const v = window.__vantageView, boxes = () => Array.from(document.querySelectorAll('.vt-edit-provider input'));
+				const states = () => boxes().map(b => [ b.checked, b.disabled ]);
+				v.setEditing(true);
+				const before = states();
+				boxes()[1].focus();
+				boxes()[1].click();
+				const focus = document.activeElement === boxes()[1];
+				boxes()[3].click();
+				for (let i = 0; i < 50 && !v.st.ext.ups; i++) await new Promise(f => setTimeout(f, 20));
+				await new Promise(f => requestAnimationFrame(f));
+				const bar = document.querySelector('.vt-edit-providers');
+				return { before, after: states(), focus, names: Array.from(bar.querySelectorAll('label')).map(l => l.textContent),
+					fits: bar.clientWidth > 0 && bar.scrollWidth <= bar.clientWidth + 1 && document.documentElement.scrollWidth <= innerWidth };
+			});
+			assert.deepEqual(r, { before: [ [ true, false ], [ true, false ], [ true, false ], [ false, true ] ],
+				after: [ [ true, false ], [ false, true ], [ true, false ], [ true, false ] ], focus: true,
+				names: [ 'DNS (dns)', 'Mobile backup (modem)', 'Queue (sqm)', 'Power supply (ups)' ], fits: true });
+			assert.deepEqual(await shown(), [ 'dns', 'sqm', 'ups' ]);
+			await open();
+			assert.deepEqual(await shown(), [ 'dns', 'sqm', 'ups' ], 'after a reload');
+			/* the harness has no Bootstrap stylesheets to serve */
+			assert.deepEqual(page.consoleErrors.filter(e => theme !== 'bootstrap' || !/404/.test(e)), []);
+			assert.deepEqual(page.pageErrors, []);
+		} finally {
+			await page.evaluate(() => { try { localStorage.removeItem('vantage.providers.v1'); } catch (e) {} }).catch(() => {});
+			await page.close();
+		}
+	});
+
 	await run('device icons: the picker wraps on a phone and keeps the selected appliance across a poll', async () => {
 		const page = await driver.newPage({ viewport: { width: 320, height: 800 } });
 		try {
@@ -1020,6 +1101,8 @@ async function runSuite(driver, baseUrl) {
 			assert.deepEqual(page.pageErrors, []);
 		} finally { await page.close(); }
 	});
+
+	await run('Pages: installer choices, login card and wired demo under the project prefix', () => require('./site')(driver));
 
 	return results;
 }
