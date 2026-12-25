@@ -3,6 +3,7 @@
 
 用法：
   python tools/bump_version.py 1.3.13-14            # 升到 1.3.13-14
+  python tools/bump_version.py 1.3.18               # 写 1.3.18，构建时发行号按 1 处理（1.3.18-1 / 1.3.18-r1）
   python tools/bump_version.py 1.3.13-14 --check    # 只检查是否还有旧版本残留
   python tools/bump_version.py 1.3.13-14 --dry-run  # 打印将要改的文件，不落盘
 
@@ -11,7 +12,9 @@
   - install.sh（默认版本 3 处）
   - README.md（apk 文件名示例）
   - docs/*.md（适用版本、安装命令、构建产物清单）
+  - site/index.html（官网本地源码，仅本地存在时处理）
   - website/index.html（版本徽标与安装命令，仅本地存在时处理）
+  - website/worker.js：由 website/build_worker.py 从 website/index.html 重新生成
   - docs/*.html 与 dist/ 三份发布文档：由 build_docs.py 从 docs/*.md 重新生成，不在这里替换
 
 刻意不改的行：
@@ -36,6 +39,7 @@ TARGET_FILES = [
     ROOT / "install.sh",
     ROOT / "README.md",
     ROOT / "CHANGELOG.md",
+    ROOT / "site" / "index.html",
     ROOT / "website" / "index.html",
 ]
 
@@ -51,37 +55,50 @@ def read_current_version() -> str:
 def version_forms(version: str) -> tuple[str, str]:
     """返回 (ipk 形式, apk 形式)。
 
-    ipk/run 用「主版本-发行号」如 1.3.13-13；apk 文件名用「主版本-r发行号」如 1.3.13-r13。
+    VERSION 可直接写「主版本」如 1.3.18（发行号按 1 处理），也可写「主版本-发行号」如 1.3.13-13。
+    ipk/run 用「主版本-发行号」如 1.3.18-1；apk 文件名用「主版本-r发行号」如 1.3.18-r1。
     """
-    if "-" not in version:
-        raise SystemExit("版本号需形如 1.3.13-13（带发行号）")
-    base, release = version.rsplit("-", 1)
-    if not release.isdigit():
-        raise SystemExit("发行号必须是数字，例如 1.3.13-13")
-    return version, "%s-r%s" % (base, release)
+    if "-" in version:
+        base, release = version.rsplit("-", 1)
+        if not release.isdigit():
+            raise SystemExit("发行号必须是数字，例如 1.3.13-13")
+    else:
+        base, release = version, "1"
+    return "%s-%s" % (base, release), "%s-r%s" % (base, release)
 
 
 def is_history_line(line: str, version: str) -> bool:
-    if re.match(HISTORY_ROW_TMPL % re.escape(version), line):
-        return True
-    return bool(re.match(CHANGELOG_HEAD_TMPL % re.escape(version), line))
+    ipk, _ = version_forms(version)
+    forms = {version, ipk}
+    for form in forms:
+        if re.match(HISTORY_ROW_TMPL % re.escape(form), line):
+            return True
+        if re.match(CHANGELOG_HEAD_TMPL % re.escape(form), line):
+            return True
+    return False
 
 
 def replace_in_text(text: str, old: str, new: str) -> tuple[str, int]:
     """按行替换版本号，跳过版本记录表格与更新日志标题。返回 (新文本, 替换处数)。"""
     old_ipk, old_apk = version_forms(old)
     new_ipk, new_apk = version_forms(new)
+    # 包文件名里的发行号形式：1.3.13-22_all.ipk / -legacy_all.ipk / .run
+    pkg_re = re.compile(re.escape(old_ipk) + r"(?=(?:_all\.ipk|-legacy_all\.ipk|\.run)\b)")
+    # 展示版本（适用版本、VERSION 赋值、升版示例等）：不带发行号后缀
+    raw_re = re.compile(re.escape(old) + r"(?!-\d)")
     out = []
     count = 0
     for line in text.splitlines(keepends=True):
-        if is_history_line(line.rstrip("\r\n"), old_ipk):
+        if is_history_line(line.rstrip("\r\n"), old):
             out.append(line)
             continue
-        new_line = line
-        for a, b in ((old_ipk, new_ipk), (old_apk, new_apk)):
-            if a in new_line:
-                count += new_line.count(a)
-                new_line = new_line.replace(a, b)
+        new_line, n = pkg_re.subn(new_ipk, line)
+        count += n
+        if old_apk in new_line:
+            count += new_line.count(old_apk)
+            new_line = new_line.replace(old_apk, new_apk)
+        new_line, n = raw_re.subn(new, new_line)
+        count += n
         out.append(new_line)
     return "".join(out), count
 
@@ -94,6 +111,13 @@ def collect_targets() -> list[Path]:
 
 def run_build_docs() -> int:
     return subprocess.call([sys.executable, str(ROOT / "tools" / "build_docs.py")])
+
+
+def run_build_worker() -> int:
+    script = ROOT / "website" / "build_worker.py"
+    if not script.exists():
+        return 0
+    return subprocess.call([sys.executable, str(script)])
 
 
 def main() -> int:
@@ -127,7 +151,8 @@ def main() -> int:
         if args.check:
             remain = sum(
                 1 for ln in text.splitlines()
-                if current in ln and not is_history_line(ln.strip(), current)
+                if re.search(re.escape(current) + r"(?!-\d)", ln)
+                and not is_history_line(ln.strip(), current)
             )
             if remain:
                 leftover.append((path, remain))
@@ -142,13 +167,16 @@ def main() -> int:
         return 0
 
     if not args.check:
-        VERSION_FILE.write_text(target + "\n", encoding="utf-8")
+        VERSION_FILE.write_text(target + "\n", encoding="utf-8", newline="\n")
         print("  %-46s 写入 %s" % (VERSION_FILE.relative_to(ROOT).as_posix(), target))
 
-    print("[bump] 共 %d 处；重新生成 docs/*.html" % changed)
+    print("[bump] 共 %d 处；重新生成 docs/*.html 与 website/worker.js" % changed)
     rc = run_build_docs()
     if rc != 0:
         print("[bump][警告] build_docs 返回 %d，请检查 docs 目录" % rc, file=sys.stderr)
+    rc = run_build_worker()
+    if rc != 0:
+        print("[bump][警告] build_worker 返回 %d，请检查 website 目录" % rc, file=sys.stderr)
     print("[bump] 完成。记得补写版本记录与更新日志，再执行构建脚本。")
     return 0
 
