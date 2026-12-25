@@ -100,6 +100,26 @@ sync_AdZero() {
 }
 
 # ------------------------------------------------------------------------------
+# tcp-bbr3
+# ------------------------------------------------------------------------------
+sync_bbr3() {
+    local target="apps/tcp-bbr3"
+    log_info "正在同步: $target (tcp-bbr3插件)..."
+    local tmp_dir
+    tmp_dir="$(mktemp -d)"
+
+    if clone_repo "https://github.com/QiuSimons/OpenWrt-Add" "$tmp_dir/QiuSimons"; then
+        mkdir -p "$tmp_dir/tcp-bbr3"
+        cp -rf "$tmp_dir/QiuSimons/apps/tcp-bbr3/" "$tmp_dir/tcp-bbr3/"
+        deploy_dir "$tmp_dir/tcp-bbr3" "$REPO_ROOT/$target"
+        rm -rf "$tmp_dir"
+        return 0
+    fi
+    rm -rf "$tmp_dir"
+    return 1
+}
+
+# ------------------------------------------------------------------------------
 # rtp2httpd
 # ------------------------------------------------------------------------------
 #sync_rtp2httpd() {
@@ -555,6 +575,7 @@ run_all_custom_sync() {
     local -a handlers=(
         sync_passwall
         sync_AdZero
+        sync_bbr3
         sync_openwrt_pkgs
         sync_openclash
         sync_autocore_arm
