@@ -17,9 +17,9 @@ end
 check("ipv4 ok", util.valid_ipv4("192.168.1.1"), true)
 check("ipv4 overflow", util.valid_ipv4("192.168.1.256"), false)
 check("ipv4 short", util.valid_ipv4("1.2.3"), false)
-check("ipv6 full", util.valid_ipv6("2001:db8::1"), true)
-check("ipv6 triple colon", util.valid_ipv6("2001:::1"), false)
-check("ipv6 bad char", util.valid_ipv6("2001:db8::zz"), false)
+check("ipv6 full", util.valid_client_spec("2001:db8::1"), true)
+check("ipv6 triple colon", util.valid_client_spec("2001:::1"), false)
+check("ipv6 bad char", util.valid_client_spec("2001:db8::zz"), false)
 
 -- 客户端规格
 check("client ip", util.valid_client_spec("10.0.0.1"), true)
@@ -45,6 +45,11 @@ check("release newer than own beta", util.version_newer("1.0.0", "1.0.0-b.2"), t
 check("next minor beta newer than release", util.version_newer("1.1.0-b.1", "1.0.0"), true)
 check("old beta lower than new release", util.version_newer("0.108.0-b.91", "1.0.0"), false)
 check("clean tag", util.clean_tag(" v1.2.3 "), "1.2.3")
+check("plugin release strip default pkgrel", util.plugin_release_version("1.3.18-1", "1.3.18 1.3.13-22", "1.3.18"), "1.3.18")
+check("plugin release keep exact tag", util.plugin_release_version("1.3.13-1", "1.3.13-1 1.3.18", "1.3.18"), "1.3.13-1")
+check("plugin release no unsafe strip", util.plugin_release_version("1.3.18-1", "1.3.17", "1.3.17"), "1.3.18-1")
+check("plugin release latest fallback", util.plugin_release_version("v1.3.18-1", "", "v1.3.18"), "1.3.18")
+check("plugin release keep revision", util.plugin_release_version("1.3.18-2", "1.3.18", "1.3.18"), "1.3.18-2")
 
 -- 配置内容校验和：同内容同结果，任意改动都要变化
 check("hash stable", util.hash_text("a\nb\n"), util.hash_text("a\nb\n"))
@@ -62,6 +67,9 @@ check("join scalar", util.join_words(nil), "")
 -- reason code 注册表
 local codes = require "model.adguardhome_lite.codes"
 check("warn level", codes.level("update_busy"), "warn")
+for _, code in ipairs({"action_busy", "backup_empty", "backup_too_large", "backup_invalid", "yaml_conflict"}) do
+    check("warn level " .. code, codes.level(code), "warn")
+end
 check("default level", codes.level("not_a_code"), "error")
 
 if failed > 0 then
