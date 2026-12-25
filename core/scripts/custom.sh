@@ -110,7 +110,7 @@ sync_bbr3() {
 
     if clone_repo "https://github.com/QiuSimons/OpenWrt-Add" "$tmp_dir/QiuSimons"; then
         mkdir -p "$tmp_dir/tcp-bbr3"
-        cp -rf "$tmp_dir/QiuSimons/apps/tcp-bbr3/" "$tmp_dir/tcp-bbr3/"
+        cp -rf "$tmp_dir/QiuSimons/apps/tcp-bbr3/" "$tmp_dir/tcp-bbr3"
         deploy_dir "$tmp_dir/tcp-bbr3" "$REPO_ROOT/$target"
         rm -rf "$tmp_dir"
         return 0
