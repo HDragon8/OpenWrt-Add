@@ -176,7 +176,7 @@ class ReliabilityTest(unittest.TestCase):
         self.assertIn("yaml_commit_tmp()", COMMON)
         self.assertIn('chmod 600 "$_ct_tmp"', COMMON)
         self.assertNotIn('> "$_file.tmp.$$" && mv -f', COMMON)
-        self.assertEqual(COMMON.count("yaml_commit_tmp \"$_file\" \"$_file.tmp.$$\""), 4)
+        self.assertEqual(COMMON.count("yaml_commit_tmp \"$_file\" \"$_file.tmp.$$\""), 5)
         self.assertIn('yaml_commit_tmp "$configpath" "$TMPFILE"', SET_PASSWORD)
 
     def test_backup_import_only_restores_whitelisted_options(self):
@@ -300,6 +300,111 @@ class ReliabilityTest(unittest.TestCase):
             "agh-details-body",
         ):
             self.assertNotIn("." + cls, PANEL_CSS)
+
+
+    def test_logs_toggle_disables_querylog_and_runtime_log(self):
+        # 日志总开关默认开启；关闭后同步关闭 querylog 与 log 两个区块
+        cfg = (SRC / "root" / "etc" / "config" / "adguardhome_lite").read_text(encoding="utf-8")
+        self.assertIn("option logs_enabled '1'", cfg)
+        self.assertIn('config_get logs_enabled "main" logs_enabled "1"', COMMON)
+        self.assertIn('if [ "${logs_enabled:-1}" = "0" ]; then', COMMON)
+        # init.d 停止钩子未调用 load_conf，log_event 需直接回读 UCI 兜底
+        self.assertIn('uci -q get "$CONF.main.logs_enabled"', COMMON)
+        self.assertIn("apply_logs_conf", APPLY)
+        self.assertIn("apply_logs_conf", BOOTSTRAP)
+        self.assertIn('yaml_set_section_scalar "$_al_file" "querylog" "enabled" "$_al_bool"', COMMON)
+        self.assertIn('yaml_set_section_scalar "$_al_file" "log" "enabled" "$_al_bool"', COMMON)
+        # 必须按区块替换，不能误伤 statistics 等其它区块的同名 enabled
+        self.assertIn("in_sec && /^[^[:space:]#]/ { in_sec = 0 }", COMMON)
+
+    def test_logs_toggle_api_and_ui_contract(self):
+        self.assertIn('logs_enabled = cfg("logs_enabled", "1") ~= "0"', SETTINGS)
+        self.assertIn('uci:set(CONF, "main", "logs_enabled", logs_enabled)', SETTINGS)
+        self.assertIn("if logs_enabled == nil then", SETTINGS)
+        self.assertIn('logs_enabled = cfg("logs_enabled", "1") ~= "0"', DASHBOARD)
+        logs_action = (SRC / "luasrc" / "model" / "adguardhome_lite" / "actions" / "logs.lua").read_text(encoding="utf-8")
+        self.assertIn('ctx.cfg("logs_enabled", "1") == "0"', logs_action)
+        self.assertIn('ctx.cfg("logs_enabled", "1") == "0"', RULES)
+        tab_settings = (SRC / "luasrc" / "view" / "adguardhome_lite" / "panel" / "tab-settings.htm").read_text(encoding="utf-8")
+        self.assertIn('id="agh-set-logs-enabled"', tab_settings)
+        self.assertIn("agh-cache-switch-row agh-span-full", tab_settings)
+        self.assertIn("agh-logs-off", PANEL_CSS)
+        self.assertIn(".agh-logs-off .agh-tab[data-tab='logs']", PANEL_CSS)
+        panel_htm = (SRC / "luasrc" / "view" / "adguardhome_lite" / "panel.htm").read_text(encoding="utf-8")
+        self.assertIn('logsEnabled: <%= _logs_disabled and "false" or "true" %>', panel_htm)
+        self.assertIn('if (name === \'logs\' && state.logsEnabled === false) name = \'overview\';', PANEL_JS)
+        self.assertIn("applyLogsEnabled(d.logs_enabled !== false)", PANEL_JS)
+        self.assertIn("state.logsEnabled === false", PANEL_JS)
+
+    def test_stats_auth_failure_is_reported_and_throttled(self):
+        # AGH 用 YAML 哈希校验、插件用 UCI 明文；在 AGH 原生面板改过密码后会持续 401，
+        # 必须明确提示密码不一致，并暂停轮询，避免触发 AGH 登录封禁与日志刷屏。
+        runtime = (SRC / "luasrc" / "model" / "adguardhome_lite" / "runtime.lua").read_text(encoding="utf-8")
+        self.assertIn('code == "401"', runtime)
+        self.assertIn("auth_failed = true", runtime)
+        self.assertIn("env.STATS_AUTH_FAIL", runtime)
+        self.assertIn("面板密码与插件保存的密码不一致", runtime)
+        panel = (SRC / "panel" / "06-stats-selftest.js").read_text(encoding="utf-8")
+        self.assertIn("state.statsAuthFailed", panel)
+        self.assertIn("d.stats.auth_failed", panel)
+        boot = (SRC / "panel" / "16-boot.js").read_text(encoding="utf-8")
+        self.assertIn("state.statsAuthFailed && Date.now() < (state.statsRetryAt || 0)", boot)
+        self.assertIn("state.statsRetryAt = authFailed ? Date.now() + 30000 : 0", panel)
+        self.assertIn("adguardhome_lite_stats_auth_fail", SET_PASSWORD)
+        status = (SRC / "panel" / "05-status.js").read_text(encoding="utf-8")
+        self.assertIn("d.stats.auth_failed", status)
+        self.assertIn("修改面板密码", status)
+        service = (SRC / "luasrc" / "model" / "adguardhome_lite" / "actions" / "service.lua").read_text(encoding="utf-8")
+        self.assertIn('RUN .. "_stats_auth_fail"', service)
+
+    def test_panel_password_has_no_min_length(self):
+        # 去掉 8 位下限：只校验非空与控制字符，前端与后端保持一致
+        service = (SRC / "luasrc" / "model" / "adguardhome_lite" / "actions" / "service.lua").read_text(encoding="utf-8")
+        self.assertNotIn("#password < 8", service)
+        self.assertIn("新密码不能为空", service)
+        self.assertNotIn("至少需要 8 个字符", PANEL_JS)
+        self.assertIn("新密码不能为空", PANEL_JS)
+        tab_settings = (SRC / "luasrc" / "view" / "adguardhome_lite" / "panel" / "tab-settings.htm").read_text(encoding="utf-8")
+        self.assertNotIn("至少 8 个字符", tab_settings)
+        self.assertNotIn("≥8 位", tab_settings)
+        android = (ROOT / "android" / "app" / "src" / "main" / "java" / "top" / "ozero" / "aghmanage" / "ui" / "MoreScreen.kt").read_text(encoding="utf-8")
+        self.assertNotIn("pass.length < 8", android)
+        self.assertNotIn("至少 8 位", android)
+
+    def test_password_sync_one_click_flow(self):
+        # AGH 原生面板改密后 YAML 哈希已更新、UCI 明文过期：用新密码探测 AGH，
+        # 通过后只回写 UCI 并清标记，不重写 YAML、不重启服务。
+        service = (SRC / "luasrc" / "model" / "adguardhome_lite" / "actions" / "service.lua").read_text(encoding="utf-8")
+        self.assertIn("function M.password_sync(ctx)", service)
+        sync_body = service.split("function M.password_sync(ctx)", 1)[1].split("function M.selftest", 1)[0]
+        self.assertIn("agh_request_as(", sync_body)
+        self.assertIn("/control/stats", sync_body)
+        self.assertIn('uci:set(CONF, "main", "adminpass", password)', sync_body)
+        self.assertIn('fs.remove(RUN .. "_stats_auth_fail")', sync_body)
+        self.assertNotIn("start_action", sync_body)
+        self.assertNotIn('start_action("set_password")', sync_body)
+        self.assertIn('fs.chmod("/etc/config/" .. CONF, "600")', sync_body)
+        agh = (SRC / "luasrc" / "model" / "adguardhome_lite" / "agh.lua").read_text(encoding="utf-8")
+        self.assertIn("function M.request_as(user, pass, port, path, method, body, timeout)", agh)
+        runtime = (SRC / "luasrc" / "model" / "adguardhome_lite" / "runtime.lua").read_text(encoding="utf-8")
+        self.assertIn("agh_request_as = M.agh_request_as", runtime)
+        controller = (SRC / "luasrc" / "controller" / "adguardhome_lite.lua").read_text(encoding="utf-8")
+        self.assertIn('api("password_sync", "action_password_sync")', controller)
+        panel_htm = (SRC / "luasrc" / "view" / "adguardhome_lite" / "panel.htm").read_text(encoding="utf-8")
+        self.assertIn("passwordSync:", panel_htm)
+        modals = (SRC / "luasrc" / "view" / "adguardhome_lite" / "panel" / "modals.htm").read_text(encoding="utf-8")
+        self.assertIn('id="agh-password-sync-modal"', modals)
+        self.assertIn('id="agh-sync-pass"', modals)
+        self.assertIn('id="agh-sync-save"', modals)
+        self.assertIn("agh-stats-auth-sync-btn", PANEL_JS)
+        self.assertIn("同步 AGH 新密码", PANEL_JS)
+        self.assertIn("U.passwordSync", PANEL_JS)
+        self.assertIn("openPasswordSyncModal", PANEL_JS)
+        events = (SRC / "panel" / "15-events.js").read_text(encoding="utf-8")
+        self.assertIn("$('agh-sync-save').onclick = syncPassword", events)
+        # nixio.fs 没有 read()，误写会在路由器上 500（fs.read 触发 gettable loop）
+        for lua in (SRC / "luasrc").rglob("*.lua"):
+            self.assertNotIn("fs.read(", lua.read_text(encoding="utf-8"), str(lua))
 
 
 if __name__ == "__main__":

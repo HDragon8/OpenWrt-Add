@@ -73,7 +73,12 @@
 			}
 		}
 
-		renderHeroAlerts(alerts);
+		var statsAuthFailed = !!(d.running && d.stats && d.stats.auth_failed);
+		if (statsAuthFailed) {
+			alerts.push('AdGuard Home 面板密码与插件保存的密码不一致，统计读取被拒绝（401）。若刚在 AdGuard Home 面板改过密码，点下方「同步 AGH 新密码」输入该密码即可自动同步，不重启服务；也可到「基础设置 → 插件设置 → 修改面板密码」重设。');
+		}
+
+		renderHeroAlerts(alerts, statsAuthFailed);
 
 		updateSteps(d);
 		updateOverview(d);
@@ -102,7 +107,8 @@
 	}
 
 	// Hero 标题下方的接管异常提示：有内容才显示，没有就整块隐藏
-	function renderHeroAlerts(list) {
+	// withPasswordSync 为真时追加「同步 AGH 新密码」按钮（密码不一致时的一键恢复入口）
+	function renderHeroAlerts(list, withPasswordSync) {
 		var box = $('agh-hero-alerts');
 		if (!box) return;
 		if (!list || !list.length) {
@@ -115,6 +121,15 @@
 			html += '<p class="agh-hero-alert"><span class="agh-hero-alert-tag">配置建议</span><span>' + esc(list[i]) + '</span></p>';
 		}
 		box.innerHTML = html;
+		if (withPasswordSync) {
+			var btn = document.createElement('button');
+			btn.type = 'button';
+			btn.id = 'agh-stats-auth-sync-btn';
+			btn.className = 'agh-btn agh-btn-secondary agh-small-btn agh-hero-sync-btn';
+			btn.textContent = '同步 AGH 新密码';
+			btn.onclick = openPasswordSyncModal;
+			box.appendChild(btn);
+		}
 		box.hidden = false;
 	}
 
@@ -123,20 +138,8 @@
 		var actName = { restart: '重启中', apply: '应用设置中', set_password: '修改密码中' }[d.action_name] || '处理中';
 		var mode = d.dns_mode || 'none';
 
-		// 顶栏三枚状态胶囊
-		var svcText = busy ? (d.update_running ? '内核安装中' : actName) : (d.running ? '服务运行中' : (d.enabled ? '已启用（未运行）' : '服务已停止'));
+		// 服务状态在概览与「服务控制」卡展示，顶栏不再重复
 		var svcKind = busy ? 'warn' : (d.running ? 'ok' : (d.enabled ? 'warn' : 'bad'));
-		var headSvc = $('agh-head-service');
-		if (headSvc) headSvc.textContent = svcText;
-		setDot($('agh-head-service-dot'), svcKind);
-
-		var headDns = $('agh-head-dns');
-		if (headDns) headDns.textContent = (mode === 'none' ? '仅面板模式' : (d.running ? 'DNS · ' + shortModeLabel(d) : 'DNS 未接管'));
-		setDot($('agh-head-dns-dot'), d.running && mode !== 'none' ? 'ok' : (mode === 'none' ? '' : 'warn'));
-
-		var headCore = $('agh-head-core');
-		if (headCore) headCore.textContent = d.core ? '内核 ' + (d.version || '未知') : '内核未安装';
-		setDot($('agh-head-core-dot'), d.core ? 'ok' : 'warn');
 
 		// Hero 标题与链路
 		var title = busy ? '正在应用配置…'
@@ -153,9 +156,11 @@
 
 		var lead = $('agh-hero-lead');
 		if (lead && !(d.stats && d.stats.ok)) {
-			lead.textContent = d.running
-				? '服务运行正常，正在读取过滤统计…'
-				: (d.core ? '内核已就绪，启用后即可开始拦截；也可以先到「基础设置」调整接管方式。' : '请先在下方完成第 1 步，安装 AdGuard Home 内核。');
+			lead.textContent = d.stats && d.stats.auth_failed
+				? '面板密码不一致，统计读取被拒绝；请到「基础设置 → 插件设置」重设密码。'
+				: (d.running
+					? '服务运行正常，正在读取过滤统计…'
+					: (d.core ? '内核已就绪，启用后即可开始拦截；也可以先到「基础设置」调整接管方式。' : '请先在下方完成第 1 步，安装 AdGuard Home 内核。'));
 		}
 
 		var chain = $('agh-hero-chain');

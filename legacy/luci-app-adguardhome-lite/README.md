@@ -38,7 +38,7 @@ OpenWrt / ImmortalWrt / iStoreOS 的 AdGuard Home LuCI 管理中心：安装、D
 | DNS 接入 | 接管 53、PassWall / PassWall2 前置、DNSMasq 上游、Clash 前置、仅面板五种方式；与 Clash 劫持 / 转发、PassWall 劫持共存，不关闭对方功能 |
 | 过滤规则 | 按内存 512MB / 1GB / 2GB+ 切换 4 / 5 / 6 个分类订阅（1GB 档广告分类上限翻倍并增加网页干扰，2GB+ 再增加外语分区），内存不足 384MB 时只写入 2 个精简列表；安全搜索、浏览安全、家长控制、成人内容、DoH 拦截各自开关 |
 | 看护与维护 | procd 托管，内核异常退出自动恢复 DNSMasq；PassWall 端口自动跟随；家长控制探活保护；内核与配置更新前备份、校验失败回滚 |
-| 可观测 | 概览四项统计每 2 秒刷新；查询日志与分级运行日志（带原因码）；一键只读自检；页面内检查与更新版本 |
+| 可观测 | 概览四项统计每 2 秒刷新；查询日志与分级运行日志（带原因码），可在「运行与接管」一键关闭并隐藏日志页；一键只读自检；页面内检查与更新版本 |
 
 完整的开关说明、档位细节与日志说明见 [功能说明](https://github.com/Ozero-top/luci-app-adguardhome-lite/wiki/功能说明)。
 
@@ -98,8 +98,8 @@ opkg install /tmp/luci-app-adguardhome-lite_*.ipk
 **25.12 / apk 系统**（`.ipk` 装不上，下载 `.apk` 安装；离线或不想手动处理依赖时可直接用上面的 `.run`）：
 
 ```sh
-# 先上传 luci-app-adguardhome-lite-1.3.18-r1.apk 到 /tmp
-apk add --allow-untrusted /tmp/luci-app-adguardhome-lite-1.3.18-r1.apk
+# 先上传 luci-app-adguardhome-lite-1.3.18-r3.apk 到 /tmp
+apk add --allow-untrusted /tmp/luci-app-adguardhome-lite-1.3.18-r3.apk
 ```
 
 > **注意**：LuCI「软件包管理器」上传安装执行的是不带 `--allow-untrusted` 的 `apk add`。未导入公钥时会报 `UNTRUSTED signature`；先按下方导入公钥后即可直接上传安装，也无需添加软件源。
@@ -183,6 +183,7 @@ curl -fsSL https://raw.githubusercontent.com/Ozero-top/luci-app-adguardhome-lite
 - **同时运行 Clash 时去广告不生效？** 先看 `nft list chain inet fw4 agh_dns_redirect` 是否有 `redirect to :53`，没有就重新保存一次「接管 53 端口」。见 [常见问题](https://github.com/Ozero-top/luci-app-adguardhome-lite/wiki/常见问题)。
 - **内核下载失败或重启后消失？** 检查网络与系统时间、启用 GitHub 反代；内核默认在 `/tmp`，重启会消失，可改到内置存储。
 - **卸载后 DNS 会恢复吗？** 会，只写回接管前记录的值；`--uninstall` 保留配置与内核，`--purge` 才删除。见 [卸载与回滚](https://github.com/Ozero-top/luci-app-adguardhome-lite/wiki/卸载与回滚)。
+- **在 AGH 原生面板改了密码，概览统计读不到？** 插件会提示密码不一致，概览点「同步 AGH 新密码」输入新密码即可只同步本地凭据、不重启服务；也可到「基础设置 → 插件设置 → 修改面板密码」重设。
 
 ---
 
@@ -236,7 +237,7 @@ npm run format                # prettier 格式化 CSS 分片
 **升版**
 
 ```sh
-python tools/bump_version.py 1.3.18   # 统一改 VERSION、install.sh、README、docs/*.md、官网
+python tools/bump_version.py 1.3.18-3   # 统一改 VERSION、install.sh、README、docs/*.md、官网
 python tools/build_docs.py               # 重新生成 docs/*.html 与 dist 发布文档
 ```
 
